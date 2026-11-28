@@ -217,6 +217,11 @@ image2 的 T4 隔离测试用现网权重和 A、B、C 短测权重读取同一�
 - 79 份旧缓存副本按旧标尺叠加了 84 个框，另有一条原始坐标越界。缓存画面中可见平台水印。与新库的 5,247 份媒体比对后，逐对查看 20 对相似画面，原相机水印所示时刻均不同。73 张缓存还从画面水印提取了可用于检索的候选时刻，补查的 6 份归档媒体均未达到同图证据要求。比对回执在 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/native-cache-content-identity-20261129-024904/` 和 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/native-cache-watermark-identity-20261129-025435/`。
 - 缓存比对中有 8 份归档 JPEG 的文件摘要与台账一致，完整解码时报告截断，均进入训练数据复核清单。20 对相似画面和截断记录在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/native-cache-comparison-20261129-0241/`。目前通过小类标签验收的新库照片为 11 张。
 
+### 2026-11-29 照片解码复核
+
+- 旧下载校验对上述 8 份截断 JPEG 均通过格式检查。新下载和回执恢复的完成判定均加入照片像素解码。用同一批 8 份截断文件和 8 份正常原图进行只读回放，截断文件全部报 `invalid_image`，正常原图全部通过。下载与回执恢复相关的 61 项测试通过。 [下载校验规则](pbiomon-download.md#状态与完整性)
+- 已启动晚期照片候选的只读解码与像素去重复核，覆盖 41,002 条资源、40,180 份不同的媒体文件。按原媒体摘要核验文件，保留尺寸、EXIF 方向和显示像素指纹。回放回执在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/photo-decoder-validation-20261129/archive-media-replay.json`。全检回执在任务结束后写入 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/late-photo-decoded-20261129-030222/`。
+
 ### 2026-11-29 新库独立测试候选的原图和帧核验
 
 - 对晚于现网模型导出时间的 80 张照片和 8 个视频，逐文件复核原媒体 SHA256 及不可变标注版本。80 张照片的 EXIF `DateTimeOriginal` 日期与台账一致，覆盖 21 个相机日期组。历史训练库中没有对应的同名文件或相同 SHA256。

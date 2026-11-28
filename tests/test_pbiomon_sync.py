@@ -151,14 +151,21 @@ class StateTests(unittest.TestCase):
     def resource(self, rid='A', kind='PHOTO'):
         return dict(self.store.db.execute('SELECT * FROM resources WHERE resource_id=? AND resource_type=?', (rid, kind)).fetchone())
 
-    def receipt(self, row):
+    def receipt(self, row, body=b'complete synthetic binary'):
         path = self.root / 'raw/objects/test.bin'
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b'complete synthetic binary')
+        path.write_bytes(body)
         return {'resource_type': row['resource_type'], 'resource_id': row['resource_id'],
                 'file_path': str(path.relative_to(self.root)), 'sha256': sync.sha256_file(path),
                 'byte_size': path.stat().st_size, 'file_mtime_ns': path.stat().st_mtime_ns,
                 'content_type': 'image/jpeg', 'width': 100, 'height': 80, 'media': {}, 'completed_at': sync.now()}
+
+    def jpeg_bytes(self):
+        from PIL import Image
+
+        with io.BytesIO() as buffer:
+            Image.new('RGB', (100, 80), (21, 67, 127)).save(buffer, 'JPEG')
+            return buffer.getvalue()
 
     def test_cross_page_species_merge_does_not_create_second_download(self):
         self.ingest([record(species='s1')], 'cursor-2')
@@ -372,7 +379,7 @@ class StateTests(unittest.TestCase):
         self.ingest([record()])
         row = self.store.claim(('PHOTO',), 'old-worker')
         downloader = sync.Downloader(self.store, '10.249.0.110', 1, threading.Event(), lambda *a, **k: None)
-        receipt = self.receipt(row)
+        receipt = self.receipt(row, self.jpeg_bytes())
         sync.atomic_json(downloader.receipt_path(row), receipt)
         self.assertEqual(self.store.recover_claims(), 1)
         claimed = self.store.claim(('PHOTO',), 'new-worker')
@@ -380,6 +387,21 @@ class StateTests(unittest.TestCase):
         self.assertTrue(reused)
         self.assertEqual(recovered['sha256'], receipt['sha256'])
         self.assertEqual(self.resource()['status'], 'done')
+
+    def test_truncated_legacy_photo_receipt_is_rejected_during_recovery(self):
+        self.ingest([record()])
+        row = self.store.claim(('PHOTO',), 'worker')
+        downloader = sync.Downloader(self.store, '10.249.0.110', 1, threading.Event(), lambda *a, **k: None)
+        receipt = self.receipt(row, self.jpeg_bytes()[:-20])
+        receipt_path = downloader.receipt_path(row)
+        sync.atomic_json(receipt_path, receipt)
+        with mock.patch.object(sync.subprocess, 'Popen') as network, self.assertRaises(sync.DownloadError) as caught:
+            downloader.download(row)
+        network.assert_not_called()
+        self.assertEqual(caught.exception.code, 'invalid_image')
+        self.assertTrue(caught.exception.permanent)
+        self.assertEqual(self.resource()['status'], 'downloading')
+        self.assertEqual(json.loads(receipt_path.read_text()), receipt)
 
     def test_deleted_local_file_is_requeued_on_restart(self):
         self.ingest([record()])
@@ -586,14 +608,31 @@ class StateTests(unittest.TestCase):
         self.ingest([record()])
         row=self.store.claim(('PHOTO',),'worker')
         downloader=sync.Downloader(self.store,'10.249.0.110',1,threading.Event(),lambda *a,**k:None)
-        with mock.patch.object(sync.subprocess,'Popen',side_effect=self.fake_curl('200')):
-            with mock.patch.object(downloader,'media_info',return_value=('.jpg',100,80,{'format':'test'})):
-                receipt,reused=downloader.download(row)
+        with mock.patch.object(sync.subprocess, 'Popen', side_effect=self.fake_curl('200', body=self.jpeg_bytes())):
+            receipt, reused = downloader.download(row)
         self.assertFalse(reused)
+        self.assertTrue(receipt['media']['pixels_decoded'])
         self.assertEqual(receipt['source_url_sha256'],sync.hashlib.sha256(row['download_url'].encode()).hexdigest())
         self.assertEqual(receipt['source_resource_metadata_sha256'],sync.digest(json.loads(row['metadata_json'])))
         self.assertNotIn('do-not-log',json.dumps(receipt))
         self.assertEqual(self.resource()['status'],'done')
+
+    def test_download_rejects_truncated_jpeg_even_when_verify_passes(self):
+        from PIL import Image
+
+        truncated = self.jpeg_bytes()[:-20]
+        with Image.open(io.BytesIO(truncated)) as image:
+            image.verify()
+        self.ingest([record()])
+        row = self.store.claim(('PHOTO',), 'worker')
+        downloader = sync.Downloader(self.store, '10.249.0.110', 1, threading.Event(), lambda *a, **k: None)
+        with mock.patch.object(sync.subprocess, 'Popen', side_effect=self.fake_curl('200', body=truncated)):
+            with self.assertRaises(sync.DownloadError) as caught:
+                downloader.download(row)
+        self.assertEqual(caught.exception.code, 'invalid_image')
+        self.assertTrue(caught.exception.permanent)
+        self.assertFalse(downloader.receipt_path(row).exists())
+        self.assertEqual(self.resource()['status'], 'downloading')
 
 
 class RetryPolicyTests(unittest.TestCase):

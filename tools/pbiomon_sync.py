@@ -675,6 +675,8 @@ class Downloader:
             if receipt['resource_type'] != row['resource_type'] or receipt['resource_id'] != row['resource_id']:
                 return None
             if target.is_file() and target.stat().st_size == receipt['byte_size'] and sha256_file(target) == receipt['sha256']:
+                if row['resource_type'] == 'PHOTO':
+                    self.media_info(row, target, receipt.get('content_type'))
                 self.store.completed(row, receipt)
                 return receipt
         except (OSError, ValueError, KeyError):
@@ -701,6 +703,10 @@ class Downloader:
                     image.verify()
                 if width <= 0 or height <= 0:
                     raise ValueError()
+                # verify() closes the image and may leave JPEG scan data unchecked.
+                with Image.open(path) as image:
+                    image.load()
+                media['pixels_decoded'] = True
                 ext = {'JPEG': '.jpg', 'PNG': '.png', 'TIFF': '.tif', 'WEBP': '.webp', 'BMP': '.bmp', 'GIF': '.gif'}.get(media['format'], '.image')
                 return ext, width, height, media
             except Exception:
