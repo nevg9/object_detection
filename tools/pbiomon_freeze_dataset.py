@@ -362,10 +362,34 @@ def register(groups, key, split):
         raise ValueError(f"Source content or capture group crosses held-out splits: {key}")
 
 
-def capture_link_groups(path):
-    expected_media = {}
+def photo_identity_groups(receipt_path, manifest):
+    receipt = json.loads(receipt_path.read_bytes())
+    if receipt["status"] != "display_identity_groups_and_raw_labels_audited":
+        raise ValueError("Photo identity input needs a completed displayed-pixel audit")
+    check_file(manifest, receipt["files"][manifest.name])
+    expected_media, display_by_media = {}, {}
+    for row in records(manifest, compressed=True):
+        if row["same_split_required"] is not True or not row["members"]:
+            raise ValueError("Reviewed identical photos must share one split")
+        display = media_key(row["displayed_rgb_sha256"])
+        for member in row["members"]:
+            key = media_key(member["resource_key"])
+            if member["type"] != "PHOTO" or key != resource_key("PHOTO", member["resource_id"]):
+                raise ValueError("Invalid photo identity member")
+            sha = media_key(member["media_sha256"])
+            if expected_media.setdefault(key, sha) != sha or display_by_media.setdefault(sha, display) != display:
+                raise ValueError("Photo identity evidence disagrees about the original or displayed digest")
+    group_sizes = Counter(display_by_media.values())
+    # Original digests already cover groups with only one file hash.
+    displays = {sha: display for sha, display in display_by_media.items() if group_sizes[display] > 1}
+    return expected_media, displays
+
+
+def capture_link_groups(path, *, photo_members=None, display_groups=None):
+    expected_media = dict(photo_members or {})
     neighbors = defaultdict(set)
-    for row in records(path, compressed=path.suffix == ".gz"):
+    links = () if path is None else records(path, compressed=path.suffix == ".gz")
+    for row in links:
         if row.get("review") != "same_capture_event":
             continue
         evidence(row.get("review_evidence"))
@@ -379,6 +403,13 @@ def capture_link_groups(path):
         photo, video = pair
         neighbors[photo].add(video)
         neighbors[video].add(photo)
+
+    representatives = {}
+    for sha, display in (display_groups or {}).items():
+        first = representatives.setdefault(display, sha)
+        if first != sha:
+            neighbors[first].add(sha)
+            neighbors[sha].add(first)
 
     groups = {}
     for sha in neighbors:
@@ -411,8 +442,9 @@ def validate_capture_splits(archive_reviews, expected_media, capture_groups, *, 
 
 
 def add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, class_count,
-                link_legacy=False, capture_groups=None, compact_train_video=False):
+                link_legacy=False, capture_groups=None, compact_train_video=False, display_groups=None):
     capture_groups = capture_groups or {}
+    display_groups = display_groups or {}
     for key, split, origin, path, labels, metadata in samples:
         original = metadata["original_sha256"]
         register(groups, ("original", original), split)
@@ -421,6 +453,12 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             capture = capture_groups[original]
             register(groups, ("capture_link", capture), split)
             metadata = {**metadata, "capture_link_group": capture}
+        display_identity = None
+        if origin in ("legacy", "archive_photo") and original in display_groups:
+            display = display_groups[original]
+            display_identity = ("displayed_photo", display)
+            register(groups, display_identity, split)
+            metadata = {**metadata, "displayed_rgb_sha256": display}
         normalized = set()
         for code, x, y, w, h in labels:
             if (
@@ -468,15 +506,21 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
         # Resizing can make distinct source frames identical at 640. Keep the original sample identity.
         image_identity = ("image", reference_sha or image_sha)
         register(groups, image_identity, split)
-        if image_identity in images_seen:
-            if images_seen[image_identity] != signature:
-                raise ValueError(f"Identical image has conflicting labels: {key}")
-            images_seen[source_identity] = signature
+        duplicate_image = image_identity in images_seen
+        duplicate_display = display_identity is not None and display_identity in images_seen
+        if duplicate_image and images_seen[image_identity] != signature:
+            raise ValueError(f"Identical image has conflicting labels: {key}")
+        if duplicate_display and images_seen[display_identity] != signature:
+            raise ValueError(f"Identical displayed photo has conflicting labels: {key}")
+        if display_identity is not None:
+            images_seen[display_identity] = signature
+        images_seen[image_identity] = images_seen[source_identity] = signature
+        if duplicate_image or duplicate_display:
             image_path.unlink()
             counters["duplicate"][origin] += 1
-            emit(excluded, {"origin": origin, "key": key, "reason": "duplicate_image"})
+            reason = "duplicate_image" if duplicate_image else "duplicate_displayed_photo"
+            emit(excluded, {"origin": origin, "key": key, "reason": reason})
             continue
-        images_seen[image_identity] = images_seen[source_identity] = signature
         target.write_text(label_text, encoding="ascii")
         if not link:
             image_path.chmod(0o400)
@@ -508,11 +552,20 @@ def freeze(args, stage):
     capture_links = getattr(args, "capture_links", None)
     if capture_links is not None:
         inputs["capture_links"] = capture_links
+    photo_identity = getattr(args, "photo_identity", None)
+    photo_members, display_groups = {}, {}
+    if photo_identity is not None:
+        identity_receipt = photo_identity / "receipt.json"
+        identity_manifest = photo_identity / "photo-display-identity-groups.jsonl.gz"
+        inputs["photo_identity_receipt"] = identity_receipt
+        inputs["photo_identity_groups"] = identity_manifest
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
+    if photo_identity is not None:
+        photo_members, display_groups = photo_identity_groups(identity_receipt, identity_manifest)
     archive_compressed = args.accepted.suffix == ".gz"
-    expected_media, capture_groups = {}, {}
-    if capture_links is not None:
-        expected_media, capture_groups = capture_link_groups(capture_links)
+    expected_media, capture_groups = capture_link_groups(
+        capture_links, photo_members=photo_members, display_groups=display_groups,
+    )
     archive_splits = set()
     groups = validate_capture_splits(records(args.accepted, compressed=archive_compressed),
                                      expected_media, capture_groups, declared_splits=archive_splits)
@@ -548,10 +601,15 @@ def freeze(args, stage):
     overlaps = check_file(args.legacy_partitions / "archive-photo-overlap.jsonl.gz", old["files"]["archive-photo-overlap.jsonl.gz"])
     plans = records(args.accepted, compressed=archive_compressed)
 
+    photo_overlaps = {row["resource_key"]: row for row in records(overlaps)}
+    if groups:
+        for row in photo_overlaps.values():
+            group = capture_groups.get(row["media_sha256"])
+            if "train" in row["exact_legacy_splits"] and groups.get(("capture_link", group)) in ("val", "test"):
+                raise ValueError(f"Reviewed capture group overlaps with historical training: {group}")
     for split in SPLITS:
         (stage / "images" / split).mkdir(parents=True)
         (stage / "labels" / split).mkdir(parents=True)
-    photo_overlaps = {row["resource_key"]: row for row in records(overlaps)}
     new_samples = approved_archive(args, plans, stage, registry, class_ids, photo_overlaps)
     counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
     with (
@@ -562,7 +620,7 @@ def freeze(args, stage):
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
                         link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups,
-                        compact_train_video=getattr(args, "compact_train_video", False))
+                        compact_train_video=getattr(args, "compact_train_video", False), display_groups=display_groups)
     if not counters["train"]["legacy"] or not lists["test-legacy"]:
         raise ValueError("The approved historic data needs training and regression samples")
     if not (counters["train"]["archive_photo"] + counters["train"]["archive_video"]) or not lists["test-archive"]:
@@ -592,6 +650,15 @@ def freeze(args, stage):
         shutil.copyfile(capture_links, stage / name)
         check_file(stage / name, input_hashes["capture_links"])
         artifacts += (name,)
+    if photo_identity is not None:
+        for key, name in (
+            ("photo_identity_receipt", "metadata/photo-display-identity-receipt.json"),
+            ("photo_identity_groups", "metadata/photo-display-identity-groups.jsonl.gz"),
+        ):
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(inputs[key], stage / name)
+            check_file(stage / name, input_hashes[key])
+            artifacts += (name,)
     receipt = {
         "purpose": "comparison", "status": "frozen",
         "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -615,6 +682,7 @@ def main():
     for option in ("archive", "accepted", "legacy-partitions", "legacy-test", "classes", "out"):
         parser.add_argument(f"--{option}", type=Path, required=True)
     parser.add_argument("--capture-links", type=Path, help="Reviewed same-capture photo and video links")
+    parser.add_argument("--photo-identity", type=Path, help="Completed reviewed displayed-photo identity audit directory")
     parser.add_argument("--compact-train-video", action="store_true",
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
     legacy = parser.add_mutually_exclusive_group(required=True)

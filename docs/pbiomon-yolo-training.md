@@ -333,11 +333,19 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 将无独立测试候选引用的 2,030 份原视频加入独立工作进程。两个进程沿用同一份 9,110 份原件清单及同一解码逻辑，按视频 SHA256 写逐原件回执。已完成的同摘要结果可直接复用，进度以唯一原件回执为准。辅助进度写入同目录的 `tail-status.json`。
 
+06:57 完成当时已报告的 6 份异常原件的严格复验。原件摘要均与任务清单一致，FFmpeg 严格解码复现全部报错。涉及的 711 个源标注帧进入源视频异常复核。逐原件定位清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/strict-error-replay-20261129-065641-zSxT4azY/replays.jsonl`。
+
 ### 2026-11-29 上游字段与冻结入口复核
 
 用此前归档的监测单元和两个鉴定日期进行两次限定范围的只读查询。返回的 28 条资源物种记录与台账里的最终鉴定逐条一致。270 个框的坐标单位仍为 `UNKNOWN`，均未提供可用参考尺寸。框数组和七项鉴定属性项保持各自的原始字段，没有逐框关联键。字段核对回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/upstream-label-schema-check-20261129-063529-G638kfEf/schema-receipt.json`。
 
 正式冻结入口前移了已有的划分要求。在读取旧图库分组数据和写入派生图之前，检查历史回归测试、新库训练、独立新库测试及验证划分的审批声明。实际清单有 11 张新库训练审批、12 张旧库回归测试审批。入口用了 0.125 秒判定缺少独立新库测试及验证审批。正式冻结仍逐样本校验原件、审阅标签和划分独立性。10 项导出相关测试通过，完整隔离样例仍导出 4 张训练图、1 张验证图和 2 张测试图。回执在 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/freeze-split-readiness-20261129-063805-w1AOU3Zg/verification.json`。
+
+### 2026-11-29 同画面照片的划分和标签检查
+
+将已完成的照片像素核验接入正式冻结入口。按原件 SHA256 识别同一份文件，并用核验回执关联不同编码但显示像素完全相同的照片。同画面关系与已确认的同拍摄事件关系合并检查划分。已知与历史训练原图相同的关系组进入独立评估时，即使该历史来源本次未被选入，也会被拦截。同画面的审核标签一致时保留一份，标签冲突时进入复核。
+
+对照实际核验清单中的两组不同编码照片，在原件上复核了 4 份媒体摘要、标注版本和显示像素。隔离回放均拦截了跨划分的两组输入，标签一致的隔离样例每组保留 1 张。完整隔离数据集同时加载同画面核验与同拍摄事件核验，导出 4 张训练、1 张验证和 2 张测试图，且两类证据文件均纳入冻结回执。13 项导出测试通过。两份回执分别在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/photo-identity-freeze-20261129-065305-t8Qcw6rd/actual-photo-identity-proof.json` 和 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/photo-identity-freeze-20261129-065305-MNDw8NzD/combined-input-replay.json`。
 
 ### 对比结论
 
@@ -360,6 +368,8 @@ python3 tools/pbiomon_classes.py extend \
 审核完成后，把对应的 `approval_header` 字段写入 `--accepted` 清单，再填已核验的 `split`、`group_id` 和 `frames`。从相同标注摘要引用已核定的 `box_index` 和 `attribute_index`，独立补标记录附原图核验和补标依据。
 
 用 `--capture-links` 提供照片和视频的同拍摄事件复核清单，支持 JSONL 和 gzip 文件。导出器读取 `review` 为 `same_capture_event` 且有 `review_evidence` 的关系，按两端的资源键和原媒体 SHA256 校验。属于同一关系组的图片和视频帧必须位于同一划分，旧库中与该组媒体摘要一致的图片也遵守此约束。冻结清单记录 `capture_link_group`，回执校验 `metadata/` 中保留的复核证据副本。
+
+有同画面照片核验回执时，传 `--photo-identity` 及其目录，例如训练机上的 `/mnt/data2/pbiomon-training-v1/preflight/late-photo-display-identity-input-20261129-042939`。导出入口读取 `receipt.json` 和摘要匹配的 `photo-display-identity-groups.jsonl.gz`，把该证据合入同源划分检查，并记录 `displayed_rgb_sha256`。两份输入证据均由冻结回执锁定。
 
 每个帧记录包含实际显示宽高 `display_size`、复核依据 `review_evidence` 和完整覆盖标记 `complete`。照片的 `frame_id` 和 `ts_ms` 均为 `null`。视频使用原始帧序与时间戳。每个框记录提供 `species_id`、源 `box_index`、已确认的 `attribute_index`、标准化 `species/gender/age`、`coordinate_evidence` 和 `association_evidence`。
 

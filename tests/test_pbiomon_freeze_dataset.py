@@ -1,6 +1,7 @@
 """Check video timing, compact training frames, and capture groups during export."""
 
 from collections import Counter, defaultdict
+import gzip
 import io
 import json
 from pathlib import Path
@@ -11,7 +12,9 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from pbiomon_freeze_dataset import add_samples, capture_link_groups, freeze, validate_capture_splits, video_frames
+from pbiomon_freeze_dataset import (
+    add_samples, capture_link_groups, freeze, photo_identity_groups, validate_capture_splits, video_frames,
+)
 from pbiomon_sync import resource_key
 from pbiomon_train import checksum
 
@@ -67,32 +70,33 @@ class CaptureLinkTests(unittest.TestCase):
             add_samples([legacy], Path("."), None, None, {}, splits, {}, {}, 1, capture_groups=groups)
 
 
-class DeclaredSplitTests(unittest.TestCase):
-    def input_metadata(self, root, archive_splits, legacy_splits):
-        accepted = root / "archive.jsonl"
-        accepted.write_text("".join(json.dumps({
-            "type": "PHOTO", "resource_id": "archive-" + split, "media_sha256": "a" * 64, "split": split,
-        }) + "\n" for split in archive_splits))
-        legacy = root / "legacy.jsonl"
-        legacy.write_text("".join(json.dumps({
-            "sha256": str(i) * 64, "split": split, "exposure_evidence": "Reviewed historical split",
-        }) + "\n" for i, split in enumerate(legacy_splits)))
-        registry = root / "classes.json"
-        registry.write_text(json.dumps([{"id": 0, "name": "Species", "species": "Species",
-                                         "gender": "无法区分", "age": "无法区分"}]))
-        (root / "receipt.json").write_text(json.dumps({
-            "status": "candidate_partitions",
-            "files": {
-                "legacy-partitions.jsonl.gz": "a" * 64,
-                "archive-photo-overlap.jsonl.gz": "b" * 64,
-            },
-        }))
-        return SimpleNamespace(accepted=accepted, legacy_test=legacy, classes=registry, legacy_partitions=root)
+def split_metadata(root, archive_splits, legacy_splits):
+    accepted = root / "archive.jsonl"
+    accepted.write_text("".join(json.dumps({
+        "type": "PHOTO", "resource_id": "archive-" + split, "media_sha256": "a" * 64, "split": split,
+    }) + "\n" for split in archive_splits))
+    legacy = root / "legacy.jsonl"
+    legacy.write_text("".join(json.dumps({
+        "sha256": str(i) * 64, "split": split, "exposure_evidence": "Reviewed historical split",
+    }) + "\n" for i, split in enumerate(legacy_splits)))
+    registry = root / "classes.json"
+    registry.write_text(json.dumps([{"id": 0, "name": "Species", "species": "Species",
+                                     "gender": "无法区分", "age": "无法区分"}]))
+    (root / "receipt.json").write_text(json.dumps({
+        "status": "candidate_partitions",
+        "files": {
+            "legacy-partitions.jsonl.gz": "a" * 64,
+            "archive-photo-overlap.jsonl.gz": "b" * 64,
+        },
+    }))
+    return SimpleNamespace(accepted=accepted, legacy_test=legacy, classes=registry, legacy_partitions=root)
 
+
+class DeclaredSplitTests(unittest.TestCase):
     def test_train_only_archive_is_rejected_before_legacy_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            args = self.input_metadata(root, ["train"], ["test"])
+            args = split_metadata(root, ["train"], ["test"])
             stage = root / "stage"
             stage.mkdir()
             with self.assertRaisesRegex(ValueError, "independent archive test, validation"):
@@ -102,10 +106,105 @@ class DeclaredSplitTests(unittest.TestCase):
     def test_validation_can_be_declared_by_historical_review(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            args = self.input_metadata(root, ["train", "test"], ["val", "test"])
+            args = split_metadata(root, ["train", "test"], ["val", "test"])
             # Reaching the missing legacy payload verifies that declared roles passed preflight.
             with self.assertRaisesRegex(ValueError, "missing file: .*legacy-partitions"):
                 freeze(args, root / "stage")
+
+
+class PhotoIdentityTests(unittest.TestCase):
+    def photo(self, name, sha, split):
+        return {"type": "PHOTO", "resource_id": name, "media_sha256": sha, "split": split}
+
+    def audit(self, folder, *photos):
+        folder.mkdir()
+        manifest = folder / "photo-display-identity-groups.jsonl.gz"
+        with gzip.open(manifest, "wt") as stream:
+            stream.write(json.dumps({
+                "displayed_rgb_sha256": "e" * 64,
+                "same_split_required": True,
+                "members": [{**p, "resource_key": resource_key("PHOTO", p["resource_id"])} for p in photos],
+            }) + "\n")
+        receipt = folder / "receipt.json"
+        receipt.write_text(json.dumps({
+            "status": "display_identity_groups_and_raw_labels_audited",
+            "files": {manifest.name: checksum(manifest)},
+        }))
+        return receipt, manifest
+
+    def test_equal_photos_bridge_capture_links_via_an_unselected_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            left = self.photo("first", "a" * 64, "test")
+            right = self.photo("alias", "b" * 64, "train")
+            video = {"type": "VIDEO", "resource_id": "clip", "media_sha256": "c" * 64, "split": "train"}
+            expected, displays = photo_identity_groups(*self.audit(root / "identity", left, right))
+            links = root / "links.jsonl"
+            links.write_text(json.dumps({
+                "review": "same_capture_event", "review_evidence": "Confirmed same event",
+                "photo_key": resource_key("PHOTO", right["resource_id"]), "photo_sha256": right["media_sha256"],
+                "video_key": resource_key("VIDEO", video["resource_id"]), "video_sha256": video["media_sha256"],
+            }) + "\n")
+            expected, groups = capture_link_groups(links, photo_members=expected, display_groups=displays)
+            self.assertEqual(groups[left["media_sha256"]], groups[video["media_sha256"]])
+            with self.assertRaisesRegex(ValueError, "capture group crosses"):
+                validate_capture_splits([left, video], expected, groups)
+
+    def test_historical_exposure_of_an_unselected_equal_photo_blocks_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = split_metadata(root, ["train", "val", "test"], ["test"])
+            photos = [self.photo("archive-" + split, sha * 64, split)
+                      for split, sha in (("train", "a"), ("val", "b"), ("test", "c"))]
+            args.accepted.write_text("".join(json.dumps(p) + "\n" for p in photos))
+            old_photo = self.photo("historically-exposed", "d" * 64, "train")
+            args.photo_identity = root / "identity"
+            self.audit(args.photo_identity, photos[-1], old_photo)
+            legacy, overlaps = (root / name for name in ("legacy-partitions.jsonl.gz", "archive-photo-overlap.jsonl.gz"))
+            with gzip.open(legacy, "wt"):
+                pass
+            with gzip.open(overlaps, "wt") as stream:
+                stream.write(json.dumps({
+                    "resource_key": resource_key("PHOTO", old_photo["resource_id"]),
+                    "media_sha256": old_photo["media_sha256"], "exact_legacy_splits": ["train"],
+                }) + "\n")
+            (root / "receipt.json").write_text(json.dumps({
+                "status": "candidate_partitions", "files": {f.name: checksum(f) for f in (legacy, overlaps)},
+            }))
+            with self.assertRaisesRegex(ValueError, "capture group overlaps with historical training"):
+                freeze(args, root / "stage")
+            self.assertFalse((root / "stage").exists())
+
+    def test_same_displayed_photo_requires_equal_reviewed_labels(self):
+        for conflicting in (False, True):
+            with self.subTest(conflicting=conflicting), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "images/train").mkdir(parents=True)
+                (root / "labels/train").mkdir(parents=True)
+                first, second = root / "first.jpg", root / "second.jpg"
+                first.write_bytes(b"original A")
+                second.write_bytes(b"original B")
+                display = "a" * 64
+                displays = {checksum(p): display for p in (first, second)}
+                samples = [
+                    (name, "train", origin, path, [(0, center, 0.5, 0.25, 0.25)], {
+                        "original_sha256": checksum(path), "group_id": name,
+                    })
+                    for name, origin, path, center in (
+                        ("legacy", "legacy", first, 0.5),
+                        ("archive", "archive_photo", second, 0.4 if conflicting else 0.5),
+                    )
+                ]
+                manifest, excluded = io.StringIO(), io.StringIO()
+                arguments = (samples, root, manifest, excluded, defaultdict(Counter), {}, {}, defaultdict(list), 1)
+                if conflicting:
+                    with self.assertRaisesRegex(ValueError, "Identical displayed photo has conflicting labels"):
+                        add_samples(*arguments, display_groups=displays)
+                else:
+                    add_samples(*arguments, display_groups=displays)
+                    self.assertEqual([p.name for p in (root / "images/train").iterdir()], ["legacy.jpg"])
+                    self.assertEqual(json.loads(manifest.getvalue())["displayed_rgb_sha256"], display)
+                    self.assertEqual(json.loads(excluded.getvalue())["reason"], "duplicate_displayed_photo")
 
 
 class VideoTimingTests(unittest.TestCase):
