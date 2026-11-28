@@ -1,5 +1,7 @@
-"""Check video timing and reviewed capture groups during dataset export."""
+"""Check video timing, compact training frames, and capture groups during export."""
 
+from collections import Counter, defaultdict
+import io
 import json
 from pathlib import Path
 import sys
@@ -11,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from pbiomon_freeze_dataset import add_samples, capture_link_groups, validate_capture_splits, video_frames
 from pbiomon_sync import resource_key
+from pbiomon_train import checksum
 
 
 class CaptureLinkTests(unittest.TestCase):
@@ -104,3 +107,67 @@ class VideoTimingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing container_start timestamp"):
                 video_frames(Path("test.mp4"), frames, Path(directory), time_basis="container_start")
         self.assertEqual(commands.call_count, 1)
+
+
+class CompactTrainingVideoTests(unittest.TestCase):
+    def sample(self, source, name, split, sha):
+        return (name, split, "archive_video", source, [(0, 0.5, 0.5, 0.25, 0.25)], {
+            "original_sha256": sha * 64, "group_id": name,
+            "reviewed_frame": {"frame_id": 0, "display_size": [3840, 2160]},
+        })
+
+    def write_samples(self, stage, samples):
+        for split in ("train", "val", "test"):
+            for directory in ("images", "labels"):
+                (stage / directory / split).mkdir(parents=True)
+        manifest = io.StringIO()
+        counts = defaultdict(Counter)
+        add_samples(samples, stage, manifest, io.StringIO(), counts, {}, {}, defaultdict(list), 1,
+                    compact_train_video=True)
+        return [json.loads(line) for line in manifest.getvalue().splitlines()], counts
+
+    def test_compact_frames_keep_full_resolution_identity_and_evaluation_jpegs(self):
+        def encode(source, target, display_size, stored_size):
+            self.assertEqual(display_size, (3840, 2160))
+            self.assertEqual(stored_size, (640, 360))
+            target.write_bytes(b"The training inputs have the same pixels")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "pbiomon_freeze_dataset.write_lossless_training_frame", side_effect=encode,
+        ) as writer:
+            stage = Path(directory)
+            sources = {split: stage / f"{split}.jpg" for split in ("first", "second", "val", "test")}
+            for name, source in sources.items():
+                source.write_bytes(name.encode())
+            rows, counts = self.write_samples(stage, [
+                self.sample(sources[name], name, split, sha)
+                for name, split, sha in (
+                    ("first", "train", "a"), ("second", "train", "b"), ("val", "val", "c"), ("test", "test", "d"),
+                )
+            ])
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(writer.call_count, 2)
+            self.assertEqual(counts["compact_training_video"]["frames"], 2)
+            first, second, val, test = rows
+            self.assertEqual(first["image_sha256"], second["image_sha256"])
+            for row in (first, second):
+                self.assertEqual(row["stored_image_size"], [640, 360])
+                self.assertTrue(row["image"].endswith(".webp"))
+                self.assertEqual(row["reference_jpeg_sha256"], checksum(sources[row["key"]]))
+            for row in (val, test):
+                self.assertTrue(row["image"].endswith(".jpg"))
+                self.assertEqual(row["image_sha256"], checksum(sources[row["key"]]))
+
+    def test_compaction_does_not_hide_an_exact_image_in_a_held_out_split(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "pbiomon_freeze_dataset.write_lossless_training_frame",
+            side_effect=lambda source, target, *_: target.write_bytes(b"compact training data"),
+        ):
+            stage = Path(directory)
+            source = stage / "same-full-resolution.jpg"
+            source.write_bytes(b"same full resolution data")
+            with self.assertRaisesRegex(ValueError, "crosses held-out splits"):
+                self.write_samples(stage, [
+                    self.sample(source, "train", "train", "a"),
+                    self.sample(source, "test", "test", "b"),
+                ])

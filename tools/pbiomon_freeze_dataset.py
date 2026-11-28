@@ -22,7 +22,9 @@ from pbiomon_classes import AGES, GENDERS, load_registry
 from pbiomon_legacy_partitions import emit, records
 from pbiomon_stage_legacy import check_cache, image_path as cached_image, media_key, ready_image
 from pbiomon_sync import digest, resource_key
-from pbiomon_train import check_file, checksum, local_child, write_json
+from pbiomon_train import (
+    TRAIN_IMAGE_SIZE, check_file, checksum, compact_training_video_settings, local_child, write_json,
+)
 
 
 SPLITS = ("train", "val", "test")
@@ -239,6 +241,28 @@ def training_photo(source, path, size):
         display.convert("RGB").save(path, "JPEG", quality=95)
 
 
+def training_frame_size(display_size):
+    ratio = TRAIN_IMAGE_SIZE / max(display_size)
+    return tuple(min(math.ceil(axis * ratio), TRAIN_IMAGE_SIZE) for axis in display_size)
+
+
+def write_lossless_training_frame(source, target, display_size, stored_size):
+    import cv2
+    import numpy as np
+
+    decoded = cv2.imdecode(np.fromfile(source, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if decoded is None or decoded.shape[:2][::-1] != display_size:
+        raise ValueError(f"Training decoder disagrees with the reviewed frame size: {source.name}")
+    if stored_size != display_size:
+        decoded = cv2.resize(decoded, stored_size, interpolation=cv2.INTER_LINEAR)
+    Image.fromarray(cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)).save(
+        target, "WEBP", lossless=True, quality=75, method=4,
+    )
+    restored = cv2.imdecode(np.fromfile(target, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if not np.array_equal(restored, decoded):
+        raise ValueError(f"Lossless WebP changed the training input pixels: {source.name}")
+
+
 def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps):
     seen = set()
     for review in plans:
@@ -383,7 +407,7 @@ def validate_capture_splits(archive_reviews, expected_media, capture_groups):
 
 
 def add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, class_count,
-                link_legacy=False, capture_groups=None):
+                link_legacy=False, capture_groups=None, compact_train_video=False):
     capture_groups = capture_groups or {}
     for key, split, origin, path, labels, metadata in samples:
         original = metadata["original_sha256"]
@@ -413,10 +437,22 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             counters["duplicate"][origin] += 1
             emit(excluded, {"origin": origin, "key": key, "reason": "duplicate_source"})
             continue
-        image_path = stage / "images" / split / (key + ".jpg")
+        stored_size = None
+        if compact_train_video and split == "train" and origin == "archive_video":
+            display_size = tuple(metadata["reviewed_frame"]["display_size"])
+            resized = training_frame_size(display_size)
+            if min(resized) >= 10:
+                stored_size = resized
+        suffix = ".webp" if stored_size is not None else ".jpg"
+        image_path = stage / "images" / split / (key + suffix)
         target = stage / "labels" / split / (key + ".txt")
         link = link_legacy and origin == "legacy"
-        if link:
+        reference_sha = None
+        if stored_size is not None:
+            reference_sha = checksum(path)
+            write_lossless_training_frame(path, image_path, display_size, stored_size)
+            metadata = {**metadata, "reference_jpeg_sha256": reference_sha, "stored_image_size": stored_size}
+        elif link:
             if not ready_image(path):
                 raise FileNotFoundError(f"Verified historical image is missing from the media cache: {path}")
             os.link(path, image_path, follow_symlinks=False)
@@ -425,8 +461,9 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
         image_sha = checksum(image_path)
         if origin == "legacy" and image_sha != metadata["original_sha256"]:
             raise ValueError(f"Historical photo no longer matches its scan: {path}")
-        register(groups, ("image", image_sha), split)
-        image_identity = ("image", image_sha)
+        # Resizing can make distinct source frames identical at 640. Keep the original sample identity.
+        image_identity = ("image", reference_sha or image_sha)
+        register(groups, image_identity, split)
         if image_identity in images_seen:
             if images_seen[image_identity] != signature:
                 raise ValueError(f"Identical image has conflicting labels: {key}")
@@ -446,6 +483,8 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             cohort = "legacy" if origin == "legacy" else "archive"
             lists[f"test-{cohort}"].append(relative)
         counters[split][origin] += 1
+        if stored_size is not None:
+            counters["compact_training_video"]["frames"] += 1
         class_ids = sorted({row[0] for row in normalized})
         counters[f"{split}_class_boxes"].update(row[0] for row in normalized)
         counters[f"{split}_class_images"].update(class_ids)
@@ -505,7 +544,8 @@ def freeze(args, stage):
         old_samples = legacy_samples(args, records(old_rows), old_approvals, excluded)
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
-                        link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups)
+                        link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups,
+                        compact_train_video=getattr(args, "compact_train_video", False))
     if not counters["train"]["legacy"] or not lists["test-legacy"]:
         raise ValueError("The approved historic data needs training and regression samples")
     if not (counters["train"]["archive_photo"] + counters["train"]["archive_video"]) or not lists["test-archive"]:
@@ -535,7 +575,7 @@ def freeze(args, stage):
         shutil.copyfile(capture_links, stage / name)
         check_file(stage / name, input_hashes["capture_links"])
         artifacts += (name,)
-    write_json(stage / "receipt.json", {
+    receipt = {
         "purpose": "comparison", "status": "frozen",
         "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "inputs": input_hashes,
@@ -544,7 +584,13 @@ def freeze(args, stage):
         "split_sources": {split: counters[split] for split in SPLITS},
         "duplicates_skipped": counters["duplicate"],
         "files": {name: checksum(stage / name) for name in artifacts},
-    })
+    }
+    if counters["compact_training_video"]["frames"]:
+        receipt["compact_training_video"] = {
+            "frames": counters["compact_training_video"]["frames"],
+            "settings": compact_training_video_settings(),
+        }
+    write_json(stage / "receipt.json", receipt)
 
 
 def main():
@@ -552,6 +598,8 @@ def main():
     for option in ("archive", "accepted", "legacy-partitions", "legacy-test", "classes", "out"):
         parser.add_argument(f"--{option}", type=Path, required=True)
     parser.add_argument("--capture-links", type=Path, help="Reviewed same-capture photo and video links")
+    parser.add_argument("--compact-train-video", action="store_true",
+                        help="Store training video frames as lossless WebP at the fixed 640 loader size")
     legacy = parser.add_mutually_exclusive_group(required=True)
     legacy.add_argument("--legacy-root", type=Path)
     legacy.add_argument("--legacy-media-cache", type=Path)

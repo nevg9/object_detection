@@ -13,6 +13,21 @@ import subprocess
 import sys
 
 
+TRAIN_IMAGE_SIZE = 640
+
+
+def compact_training_video_settings():
+    import cv2
+
+    return {
+        "encoding": "webp_lossless",
+        "imgsz": TRAIN_IMAGE_SIZE,
+        "ultralytics": "8.4.220",
+        "opencv": cv2.__version__,
+        "opencv_build_sha256": hashlib.sha256(cv2.getBuildInformation().encode()).hexdigest(),
+    }
+
+
 def checksum(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -144,6 +159,14 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     }
     if requested != runtime:
         raise ValueError(f"Runtime mismatch: expected {requested}, got {runtime}")
+    spec = experiment["dataset"]
+    dataset_receipt = check_file(Path(spec["receipt"]).resolve(), spec["sha256"])
+    compact = json.loads(dataset_receipt.read_bytes()).get("compact_training_video")
+    if compact is not None and (
+        compact["settings"]["ultralytics"] != ultralytics.__version__
+        or compact["settings"] != compact_training_video_settings()
+    ):
+        raise ValueError("Compact training video frames require the sealed Ultralytics and OpenCV settings")
     if not torch.cuda.is_available() or torch.cuda.device_count() != gpus:
         raise ValueError(f"Set CUDA_VISIBLE_DEVICES to exactly {gpus} available GPU(s)")
     device = ",".join(str(index) for index in range(gpus))
@@ -203,6 +226,11 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         actual = {"train": len(trainer.train_loader.dataset), "val": len(trainer.test_loader.dataset)}
         if actual != {key: counts[key] for key in actual}:
             raise ValueError(f"Ultralytics loaded unexpected split sizes: {actual}")
+        dataset = trainer.train_loader.dataset
+        if compact is not None and (
+            dataset.imgsz != TRAIN_IMAGE_SIZE or dataset.rect or dataset.tile or trainer.args.multi_scale
+        ):
+            raise ValueError("Compact training video frames require the fixed 640 detection loader")
         if not trainer.amp:
             raise ValueError("FP16 AMP did not pass runtime checks")
 
@@ -244,7 +272,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     model.add_callback("on_model_save", save_continuation)
     common = {
         "data": str(data), "epochs": options["epochs"], "batch": options["batch"],
-        "imgsz": 640, "workers": options["workers"], "device": device, "amp": True,
+        "imgsz": TRAIN_IMAGE_SIZE, "workers": options["workers"], "device": device, "amp": True,
         "optimizer": "AdamW", "lr0": options["lr0"], "nbs": options["nbs"],
         "seed": options["seed"], "patience": 0, "val": True, "plots": False,
         "cache": False, "compile": False, "pretrained": True,

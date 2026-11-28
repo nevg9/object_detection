@@ -280,6 +280,8 @@ image2 的 T4 隔离测试用现网权重和 A、B、C 短测权重读取同一�
 - 使用相同 23 个原视频的 `q=2` 样本，每段一帧，按 6 类分辨率投影。全分辨率无损 WebP 和 PNG 的 OpenCV 解码像素均逐项相同，容量估算为 9.71 TB 和 15.20 TB。Zstandard 压缩后能还原 JPEG 的全部字节，样本仅节省 0.028%，容量仍约 3.20 TB。
 - 复用 Ultralytics 8.4.220 的 640 长边预处理，将得到的 BGR 像素存为无损 WebP 和 PNG。重读后的 23 帧逐像素一致，若全部 1,405,156 个候选帧采用该输入形态，估算分别为 571 GB 和 781 GB。这个估算覆盖硬盘容量上界核算中的帧数。正式用量按实际通过验收的训练帧和保留全分辨率的验证、测试帧分别计算。
 - 在同版本的实际训练数据入口，用 23 张原分辨率 JPEG 和对应的 23 张 640 WebP，配合同一份隔离测试框。开启和关闭 Mosaic 分别完成 23 个增强样本及 3 个批次的逐项比较，模型输入图像、类别和边框张量全部一致。640 文件的原始尺寸元信息变为缩放后的尺寸，候选方式适用于固定 640 的训练帧。正式验证和测试使用原分辨率与原始尺寸元信息。短测回执位于 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/lossless-frame-layout-20261129-042654-1UWJzc/`，配对加载回执在其中的 `paired-training-inputs/receipt.json`。
+- 冻结入口已增加 `--compact-train-video`。每个存为无损 WebP 的训练视频帧均回读校验 640 输入像素，去重和跨划分检查继续使用原分辨率 JPEG 的摘要。默认存储和无损存储的隔离导出均包含 4 张训练图、1 张验证图和 2 张测试图，7 份标签摘要一致。2 个训练视频帧的 640 输入像素一致，其余 5 张照片的 JPEG 字节摘要一致。新版导出代码另通过前述 23 个原视频帧的重放，8 项导出回归测试通过。
+- 用含 2 个 WebP 训练帧的同一隔离混合集，在 image2 的三张 T4 上运行 A、B、C。三组分别保存第 1 轮检查点，恢复优化器与 AMP 状态后完成第 2 轮，最终权重摘要均核验。A 保留 1,167 个原类并扩展 2 个隔离测试类，三个检测头层级均通过旧权重核对。导出及接续回执位于 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/compact-video-export-20261129-044923-NYJoLX/` 的 `freeze-proof.json` 和 `launch-proof.json`。
 
 ### 对比结论
 
@@ -317,6 +319,8 @@ python3 tools/pbiomon_classes.py extend \
 ```
 
 跨机落盘时，旧库发送端用 `pbiomon_stage_legacy.py pack` 按分组回执打包，接收端用 `receive` 将流写入 `--cache`。续传时在接收端用 `missing` 取缺失摘要列表，发送端和接收端都用同一份列表作为 `--wanted`。训练机的缓存和版本目录放在同一文件系统。冻结时传 `--legacy-media-cache "$legacy_media_cache"`，导出工具校验缓存内容后引用同一份旧图。
+
+固定 640 输入的三组实验可给冻结命令加 `--compact-train-video`，以无损 WebP 保存缩放后短边至少 10 像素的训练视频帧。默认导出为 JPEG。封存清单记录参考 JPEG 摘要、WebP 摘要和落盘尺寸，回执记录 OpenCV 构建、Ultralytics 版本与固定输入尺寸。训练入口核对该配置。框转换与去重使用原画面，验证及测试使用原分辨率。
 
 同一份实验 JSON 记录 `purpose=comparison`、`runs`、带摘要的 `dataset.receipt`、A/B/C 的初始权重路径及摘要、`runtime` 和 `training` 参数。冻结回执记录图片来源、训练／验证／测试样本量，以及 `data.yaml`、`classes.json`、`manifest.jsonl.gz` 和三份划分列表的摘要。正式使用时设置当前可用的 CUDA 设备和已验收的 Ultralytics 路径，A、B、C 分别传对应的 `--strategy`。中断后沿用相同实验文件和组别，加 `--resume`。
 
