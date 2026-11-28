@@ -7,7 +7,6 @@ from decimal import Decimal, InvalidOperation
 import datetime as dt
 import fcntl
 import gzip
-from itertools import chain
 import json
 import math
 import os
@@ -394,15 +393,20 @@ def capture_link_groups(path):
     return expected_media, groups
 
 
-def validate_capture_splits(archive_reviews, expected_media, capture_groups):
+def validate_capture_splits(archive_reviews, expected_media, capture_groups, *, declared_splits=None):
     splits = {}
+    declared = set() if declared_splits is None else declared_splits
     for review in archive_reviews:
+        split = review["split"]
+        if split not in SPLITS:
+            raise ValueError("Invalid reviewed archive split")
+        declared.add(split)
         key = resource_key(review["type"], review["resource_id"])
         sha = review["media_sha256"]
         if key in expected_media and expected_media[key] != sha:
             raise ValueError(f"Media SHA256 differs from its reviewed capture link: {key}")
         if sha in capture_groups:
-            register(splits, ("capture_link", capture_groups[sha]), review["split"])
+            register(splits, ("capture_link", capture_groups[sha]), split)
     return splits
 
 
@@ -506,17 +510,16 @@ def freeze(args, stage):
         inputs["capture_links"] = capture_links
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
     archive_compressed = args.accepted.suffix == ".gz"
-    groups, capture_groups = {}, {}
+    expected_media, capture_groups = {}, {}
     if capture_links is not None:
         expected_media, capture_groups = capture_link_groups(capture_links)
-        groups = validate_capture_splits(records(args.accepted, compressed=archive_compressed),
-                                         expected_media, capture_groups)
+    archive_splits = set()
+    groups = validate_capture_splits(records(args.accepted, compressed=archive_compressed),
+                                     expected_media, capture_groups, declared_splits=archive_splits)
     registry, class_ids, _ = load_registry(args.classes)
     old = json.loads(legacy_receipt.read_bytes())
     if old["status"] != "candidate_partitions":
         raise ValueError("Legacy partitions have not completed")
-    old_rows = check_file(args.legacy_partitions / "legacy-partitions.jsonl.gz", old["files"]["legacy-partitions.jsonl.gz"])
-    overlaps = check_file(args.legacy_partitions / "archive-photo-overlap.jsonl.gz", old["files"]["archive-photo-overlap.jsonl.gz"])
     old_approvals = {}
     for row in records(args.legacy_test, compressed=args.legacy_test.suffix == ".gz"):
         sha = row["sha256"]
@@ -526,16 +529,30 @@ def freeze(args, stage):
         old_approvals[sha] = (split, evidence(row["exposure_evidence"]))
     if not old_approvals:
         raise ValueError("The historic regression set needs at least one accepted sample")
-    plans = records(args.accepted, compressed=archive_compressed)
-    first = next(plans, None)
-    if first is None:
+    if not archive_splits:
         raise ValueError("No approved archive data")
+    legacy_splits = {split for split, _ in old_approvals.values()}
+    missing = []
+    if "test" not in legacy_splits:
+        missing.append("historical regression test")
+    if "train" not in archive_splits:
+        missing.append("archive training")
+    if "test" not in archive_splits:
+        missing.append("independent archive test")
+    if "val" not in legacy_splits | archive_splits:
+        missing.append("validation")
+    if missing:
+        raise ValueError("Missing reviewed split declarations: " + ", ".join(missing))
+
+    old_rows = check_file(args.legacy_partitions / "legacy-partitions.jsonl.gz", old["files"]["legacy-partitions.jsonl.gz"])
+    overlaps = check_file(args.legacy_partitions / "archive-photo-overlap.jsonl.gz", old["files"]["archive-photo-overlap.jsonl.gz"])
+    plans = records(args.accepted, compressed=archive_compressed)
 
     for split in SPLITS:
         (stage / "images" / split).mkdir(parents=True)
         (stage / "labels" / split).mkdir(parents=True)
     photo_overlaps = {row["resource_key"]: row for row in records(overlaps)}
-    new_samples = approved_archive(args, chain((first,), plans), stage, registry, class_ids, photo_overlaps)
+    new_samples = approved_archive(args, plans, stage, registry, class_ids, photo_overlaps)
     counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
     with (
         gzip.open(stage / "manifest.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as manifest,

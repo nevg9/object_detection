@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from pbiomon_freeze_dataset import add_samples, capture_link_groups, validate_capture_splits, video_frames
+from pbiomon_freeze_dataset import add_samples, capture_link_groups, freeze, validate_capture_splits, video_frames
 from pbiomon_sync import resource_key
 from pbiomon_train import checksum
 
@@ -65,6 +65,47 @@ class CaptureLinkTests(unittest.TestCase):
                   {"original_sha256": photo["media_sha256"], "group_id": "legacy-99"})
         with self.assertRaisesRegex(ValueError, "capture group crosses"):
             add_samples([legacy], Path("."), None, None, {}, splits, {}, {}, 1, capture_groups=groups)
+
+
+class DeclaredSplitTests(unittest.TestCase):
+    def input_metadata(self, root, archive_splits, legacy_splits):
+        accepted = root / "archive.jsonl"
+        accepted.write_text("".join(json.dumps({
+            "type": "PHOTO", "resource_id": "archive-" + split, "media_sha256": "a" * 64, "split": split,
+        }) + "\n" for split in archive_splits))
+        legacy = root / "legacy.jsonl"
+        legacy.write_text("".join(json.dumps({
+            "sha256": str(i) * 64, "split": split, "exposure_evidence": "Reviewed historical split",
+        }) + "\n" for i, split in enumerate(legacy_splits)))
+        registry = root / "classes.json"
+        registry.write_text(json.dumps([{"id": 0, "name": "Species", "species": "Species",
+                                         "gender": "无法区分", "age": "无法区分"}]))
+        (root / "receipt.json").write_text(json.dumps({
+            "status": "candidate_partitions",
+            "files": {
+                "legacy-partitions.jsonl.gz": "a" * 64,
+                "archive-photo-overlap.jsonl.gz": "b" * 64,
+            },
+        }))
+        return SimpleNamespace(accepted=accepted, legacy_test=legacy, classes=registry, legacy_partitions=root)
+
+    def test_train_only_archive_is_rejected_before_legacy_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.input_metadata(root, ["train"], ["test"])
+            stage = root / "stage"
+            stage.mkdir()
+            with self.assertRaisesRegex(ValueError, "independent archive test, validation"):
+                freeze(args, stage)
+            self.assertEqual(list(stage.iterdir()), [])
+
+    def test_validation_can_be_declared_by_historical_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.input_metadata(root, ["train", "test"], ["val", "test"])
+            # Reaching the missing legacy payload verifies that declared roles passed preflight.
+            with self.assertRaisesRegex(ValueError, "missing file: .*legacy-partitions"):
+                freeze(args, root / "stage")
 
 
 class VideoTimingTests(unittest.TestCase):
