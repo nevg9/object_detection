@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, deque
 from contextlib import ExitStack
 from datetime import datetime
+from errno import EADDRNOTAVAIL
 import fcntl
 import ipaddress
 import json
@@ -115,7 +116,18 @@ def serve(cfg):
         raise RuntimeError("A source interface stopped listening")
 
 
-def fetch(route, ctx, wanted, entries, cache, receipt_sha):
+def local_address_available(route):
+    try:
+        target = bind_address(route, "target", 0)
+        family = socket.AF_INET6 if len(target) == 4 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.bind(target)
+    except OSError:
+        return False
+    return True
+
+
+def fetch(route, ctx, wanted, entries, cache, receipt_sha, *, stop_after_file=None):
     destination = bind_address(route, "source", route["port"])
     with socket.socket(socket.AF_INET6 if len(destination) == 4 else socket.AF_INET, socket.SOCK_STREAM) as raw:
         raw.settimeout(3)
@@ -126,12 +138,16 @@ def fetch(route, ctx, wanted, entries, cache, receipt_sha):
             data = json.dumps({"receipt": receipt_sha, "wanted": wanted}, separators=(",", ":"))
             tls.sendall(data.encode("ascii") + b"\n")
             with tls.makefile("rb", buffering=1024**2) as stream:
-                receive({k: entries[k] for k in wanted}, cache, stream)
+                receive({k: entries[k] for k in wanted}, cache, stream, stop_after_file=stop_after_file)
 
 
 def transfer(cfg):
     status = Path(cfg["target_status"])
     cache = Path(cfg["cache"]).resolve()
+    routes = cfg["routes"]
+    if not routes:
+        raise ValueError("The transfer plan needs at least one route")
+    preferred = routes[0]
     entries = snapshot(cfg)
     receipt_sha = cfg["partition_receipt_sha256"]
     ctx = ssl.create_default_context(cafile=cfg["server_cert"])
@@ -144,6 +160,7 @@ def transfer(cfg):
         failures = Counter()
         route_bytes = Counter()
         route_seconds = Counter()
+        preferred_address_recoveries = 0
         started = time.monotonic()
 
         def report(phase, **extra):
@@ -155,23 +172,30 @@ def transfer(cfg):
                 "present_images": len(entries) - len(pending), "remaining_images": len(pending),
                 "new_bytes": added_bytes, "batches": dict(batches), "route_failures": dict(failures),
                 "route_bytes": dict(route_bytes), "route_seconds": dict(route_seconds),
+                "preferred_address_recoveries": preferred_address_recoveries,
                 "elapsed_seconds": round(time.monotonic() - started, 3), **extra,
             })
+
+        def preferred_available():
+            return local_address_available(preferred)
 
         report("running")
         stalled = 0
         try:
             while pending:
                 progressed = False
-                for route in cfg["routes"]:
+                stop_after_file = None
+                for route in routes:
                     route_name = route["interface"]
                     wanted = [pending.popleft() for _ in range(min(route["batch"], len(pending)))]
                     tick = time.monotonic()
                     error = None
                     try:
-                        fetch(route, ctx, wanted, entries, cache, receipt_sha)
+                        fetch(route, ctx, wanted, entries, cache, receipt_sha, stop_after_file=stop_after_file)
                     except (OSError, tarfile.ReadError, EOFError) as problem:
                         error = str(problem)
+                        if route is preferred and isinstance(problem, OSError) and problem.errno == EADDRNOTAVAIL:
+                            stop_after_file = preferred_available
                     except ValueError as problem:
                         if not str(problem).startswith("The media stream ended with "):
                             pending.extendleft(reversed(wanted))
@@ -194,6 +218,8 @@ def transfer(cfg):
                         failures[route_name] += 1
                     else:
                         batches[route_name] += 1
+                        if stop_after_file is not None and fresh < len(wanted):
+                            preferred_address_recoveries += 1
                     report("running", interface=route_name, last_error=error,
                            last_batch={"images": fresh, "bytes": written, "seconds": round(elapsed, 3)})
                     if fresh:

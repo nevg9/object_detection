@@ -111,7 +111,7 @@ def receive_file(cache, stream, member, sha):
     return "stored"
 
 
-def receive(entries, cache, input_stream):
+def receive(entries, cache, input_stream, *, stop_after_file=None):
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / ".receive.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -131,6 +131,8 @@ def receive(entries, cache, input_stream):
                     raise ValueError(f"Unexpected or repeated photo in the media stream: {sha}")
                 counts[receive_file(cache, stream, member, sha)] += 1
                 seen.add(sha)
+                if stop_after_file is not None and len(seen) < len(entries) and stop_after_file():
+                    return counts
         if seen != entries.keys():
             raise ValueError(f"The media stream ended with {len(entries) - len(seen)} selected photos missing")
         return counts
