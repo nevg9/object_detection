@@ -203,6 +203,8 @@ image3 到 image2 的全量搬运已启动，范围为分组回执中的 580,838
 
 05:24:04 累计已校验 473,645 / 580,838 张，剩余 107,193 张。任务仍在运行，万兆地址恢复后已自动切回 14 次。
 
+05:49:46 累计已校验 521,382 / 580,838 张，剩余 59,456 张。接收进程仍在运行。
+
 ### 2026-11-29 独立评估入口
 
 评估入口读取训练实验的封存数据回执，核对评估图片和标签的逐文件摘要，使用相同的样本、预处理与评估设置。现网基线使用 A 的初始化权重。A、B、C 使用各自已完成训练的 `best.pt` 及对应权重摘要。评估保留基线预测类别之外的新增小类真值，按漏检计入结果。 [评估工具](../tools/pbiomon_evaluate.py)
@@ -297,6 +299,14 @@ image3 原 `torch2` 的 PyTorch 为 2.5.0+cu124。已同步 image2 的项目运�
 
 image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.220` 和 `site` 作为 `PYTHONPATH`。项目目录及回执位于 `image3:/mnt/data2/pbiomon-training-v1/runtime/pytorch-2.4.1-cu124-ultralytics-8.4.220-4525d7386a6e/`。本次环境验收时 8 张 T4 已有显存占用，GPU 训练短测待空闲卡。image0 的同名环境为 Python 3.14.3，正式跨机运行前按实际训练节点核验项目环境和可用卡。
 
+### 2026-11-29 全量逐框复核清单
+
+按已完成归档的台账生成逐资源复核清单，覆盖 414,308 张照片和 146,996 个视频。照片和视频分别包含 464,590 和 1,622,540 个原始框。视频保留了按资源和源帧号计的 1,420,826 个索引帧。每个源框记录物种、原数组位置和视频原始时刻，性别、年龄仍以原鉴定项及后续逐框核验为依据。
+
+主清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-review-requests-20261129-053446-5riDCxtQ/worklist/review-requests.jsonl.gz`。另将已经完成拍摄时间或解码筛查的 41,002 张照片和 7,191 个视频匹配到同版清单，保存可直接查找原件和逐框记录的独立测试候选索引。索引及回执已同步至 `image2:/mnt/data2/pbiomon-training-v1/preflight/late-evaluation-review-input-20261129-053446/`。候选通过逐框和拍摄事件复核后，再分配正式的训练、验证和测试划分。
+
+逐条重读 561,304 份不可变标注，核对版本摘要、原件引用、框和鉴定项原数组以及帧索引。16 个早期复核样例和 11 张已验收训练照片的引用全部匹配。与同一标注版本关联了 566 张照片的 566 个已验证框位置，作为逐框复核的坐标依据。核验回执及坐标证据已同步至 `image2:/mnt/data2/pbiomon-training-v1/preflight/archive-review-evidence-input-20261129-053446/`。
+
 ### 对比结论
 
 三组的单机双卡接续和扩类入口已通过。原始备份已为部分新照片补齐逐对象证据。正式实验仍需完成其他新库候选的框和属性验收，并取得有逐框证据的新独立测试数据。冻结混合集和独立测试后执行现网基线和 A/B/C，每组记录数据版本、权重摘要、训练配置、吞吐、测试指标和实测延迟。
@@ -312,6 +322,10 @@ python3 tools/pbiomon_classes.py extend \
 ```
 
 在可读取两份源媒体的训练机器上导出，保留快照标注、逐类图片及框数、排除记录、逐样本摘要和旧场景／新场景测试清单。新库复核输入为 JSONL，每行对应一个资源，包含 `type`、`resource_id`、`media_sha256`、`bundle_sha256`、`split`、`group_id` 和 `frames`。统一拍摄事件或近重复组使用同一个 `group_id`，验证和测试记录提供对历史训练暴露的核对证据。与历史训练同名的照片另附内容复核证据。
+
+在归档机用 `python3 tools/pbiomon_review_inventory.py --archive "$archive_root" --out "$review_dir" --review-requests` 生成待复核清单。每个资源的 `approval_header` 提供冻结所需的原件和不可变标注摘要。`source_annotations` 保存框、属性项、备注以及逐物种摘要和原始 API 页。`source_frames` 用物种 ID 和从 0 开始的框索引引用原数组，并保留每个视频框的原始时刻。缺少帧号的框列入 `unlocated_source_boxes`，其他待核字段列入 `pending`。
+
+审核完成后，把对应的 `approval_header` 字段写入 `--accepted` 清单，再填已核验的 `split`、`group_id` 和 `frames`。从相同标注摘要引用已核定的 `box_index` 和 `attribute_index`，独立补标记录附原图核验和补标依据。
 
 用 `--capture-links` 提供照片和视频的同拍摄事件复核清单，支持 JSONL 和 gzip 文件。导出器读取 `review` 为 `same_capture_event` 且有 `review_evidence` 的关系，按两端的资源键和原媒体 SHA256 校验。属于同一关系组的图片和视频帧必须位于同一划分，旧库中与该组媒体摘要一致的图片也遵守此约束。冻结清单记录 `capture_link_group`，回执校验 `metadata/` 中保留的复核证据副本。
 

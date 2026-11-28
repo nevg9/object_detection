@@ -108,6 +108,24 @@ def resource_key(kind, resource_id):
     return digest([kind, resource_id])
 
 
+def annotation_bundle(resource, annotations):
+    """Build the immutable archive bundle from its ledger rows."""
+    return {
+        'schemaVersion': 1,
+        'resource': json.loads(resource['metadata_json']),
+        'file': {
+            'status': resource['status'], 'path': resource['file_path'], 'sha256': resource['sha256'],
+            'byteSize': resource['byte_size'], 'width': resource['width'], 'height': resource['height'],
+        },
+        'collection': {'guarantee': 'observed_records_from_live_queries_not_a_server_snapshot', 'trainingExported': False},
+        'annotations': [json.loads(row['annotation_json']) for row in annotations],
+        'provenance': [{
+            'speciesId': row['species_id'], 'annotationHash': row['annotation_hash'],
+            'firstSeenAt': row['first_seen_at'], 'changedAt': row['changed_at'], 'sourcePage': row['source_page'],
+        } for row in annotations],
+    }
+
+
 def sha256_file(path):
     result = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -535,14 +553,7 @@ class Store:
         for row in rows:
             with self.lock:
                 annotations = [dict(r) for r in self.db.execute("SELECT * FROM annotations WHERE resource_type=? AND resource_id=? ORDER BY species_id", (row['resource_type'], row['resource_id']))]
-            payload = {
-                'schemaVersion': 1,
-                'resource': json.loads(row['metadata_json']),
-                'file': {'status': row['status'], 'path': row['file_path'], 'sha256': row['sha256'], 'byteSize': row['byte_size'], 'width': row['width'], 'height': row['height']},
-                'collection': {'guarantee': 'observed_records_from_live_queries_not_a_server_snapshot', 'trainingExported': False},
-                'annotations': [json.loads(a['annotation_json']) for a in annotations],
-                'provenance': [{'speciesId': a['species_id'], 'annotationHash': a['annotation_hash'], 'firstSeenAt': a['first_seen_at'], 'changedAt': a['changed_at'], 'sourcePage': a['source_page']} for a in annotations],
-            }
+            payload = annotation_bundle(row, annotations)
             hashed = digest(payload)
             base = self.root / 'raw/annotations' / row['resource_type'] / row['resource_key'][:2] / row['resource_key']
             version_path = base / (hashed + '.json')
