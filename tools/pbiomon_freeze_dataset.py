@@ -223,6 +223,140 @@ def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
     return dict(zip(sorted(offsets), images)), offsets
 
 
+def verified_prefix_inputs(root):
+    root = root.resolve()
+    return {
+        "video_prefix_receipt": root.parent / "receipt.json",
+        "video_prefix_timing": root.parent / "strict-prefix-evidence.jsonl.gz",
+        "video_prefix_header": root.parent / "prefix-header-and-evaluation-proof.json",
+        "video_prefix_export_receipt": root / "receipt.json",
+        "video_prefix_frame_index": root / "coded-frame-review-index.jsonl.gz",
+    }
+
+
+def verified_prefix_index(inputs):
+    receipt_path = inputs["video_prefix_receipt"]
+    receipt = json.loads(receipt_path.read_bytes())
+    header = json.loads(inputs["video_prefix_header"].read_bytes())
+    export = json.loads(inputs["video_prefix_export_receipt"].read_bytes())
+    receipt_sha = checksum(receipt_path)
+    if (
+        receipt["status"] != "corrupt_video_prefix_feasibility_checked"
+        or header["status"] != "prefix_visual_header_and_eval_references_rechecked"
+        or export["status"] != "strict_prefix_candidate_jpeg_export_checked"
+        or header["prefix_evidence_receipt_sha256"] != receipt_sha
+        or export["prefix_evidence_receipt_sha256"] != receipt_sha
+    ):
+        raise ValueError("Verified video prefix receipts do not match")
+    timing = inputs["video_prefix_timing"]
+    frame_index = inputs["video_prefix_frame_index"]
+    check_file(timing, receipt["files"][timing.name])
+    check_file(frame_index, export["files"][frame_index.name])
+    root = frame_index.parent.resolve()
+    unrotated = set()
+    for row in header["format_rows"]:
+        streams = row["streams"]
+        if row["header_outcome"] == "clean_header_read" and len(streams) == 1:
+            stream = streams[0]
+            if stream["rotation_tag"] in (None, 0, "0") and stream["display_matrix_present"] is False:
+                unrotated.add(media_key(row["media_sha256"]))
+
+    timing_rows = {}
+    time_fields = {
+        "first_decoded_frame": "relative_first_decode_us",
+        "container_start": "relative_container_us",
+    }
+    for row in records(timing, compressed=True):
+        if row["status"] != "strict_clean_prefix_has_timing_candidates":
+            continue
+        sha = media_key(row["media_sha256"])
+        limit = index(row["verified_clean_prefix_frames"])
+        for resource in row["resource_evidence"]:
+            bases = resource["common_time_bases_in_prefix"]
+            if not bases:
+                continue
+            key = media_key(resource["resource_key"])
+            bundle = media_key(resource["bundle_sha256"])
+            if key != resource_key("VIDEO", resource["resource_id"]) or any(basis not in time_fields for basis in bases):
+                raise ValueError("Invalid verified prefix resource identity or time basis")
+            for frame in resource["frames"]:
+                n = index(frame["frame_id"])
+                identity = (sha, key, bundle, n)
+                offsets = {basis: frame[time_fields[basis]] for basis in bases}
+                if (
+                    n >= limit or identity in timing_rows or any(type(value) is not int for value in offsets.values())
+                    or not set(bases).issubset(frame["compatible_time_bases"])
+                ):
+                    raise ValueError("Invalid frame in verified prefix timing evidence")
+                timing_rows[identity] = {
+                    "size": [frame["coded_width"], frame["coded_height"]],
+                    "picture_checksum": frame["ffmpeg_picture_checksum"],
+                    "source_times_ms": frame["source_timestamps_ms"], "offsets": offsets,
+                }
+
+    results = defaultdict(dict)
+    exported_frames = set()
+    for row in records(frame_index, compressed=True):
+        sha = media_key(row["media_sha256"])
+        n = index(row["frame_id"])
+        if sha not in unrotated:
+            raise ValueError(f"Unverified display orientation for prefix media: {sha}")
+        if (sha, n) in exported_frames or not row["source_references"]:
+            raise ValueError(f"Repeated or unreferenced frame in verified prefix export: {sha} frame {n}")
+        exported_frames.add((sha, n))
+        jpeg = local_child(root, row["jpeg_path"])
+        jpeg_sha = media_key(row["jpeg_sha256"])
+        for ref in row["source_references"]:
+            key = media_key(ref["resource_key"])
+            bundle = media_key(ref["bundle_sha256"])
+            item = timing_rows.get((sha, key, bundle, n))
+            if (
+                item is None or (key, bundle, n) in results[sha]
+                or key != resource_key("VIDEO", ref["resource_id"])
+                or ref["raw_source_times_ms"] != item["source_times_ms"]
+                or set(ref["time_basis_candidates"]) != set(item["offsets"])
+                or row["coded_size"] != item["size"] or row["source_picture_checksum"] != item["picture_checksum"]
+            ):
+                raise ValueError(f"Verified prefix frame differs from its source evidence: {sha} frame {n}")
+            results[sha][key, bundle, n] = {**item, "jpeg": jpeg, "jpeg_sha256": jpeg_sha}
+    if (
+        len(exported_frames) != export["verified_unique_candidate_images"]
+        or sum(len(rows) for rows in results.values()) != export["verified_source_frame_refs"]
+    ):
+        raise ValueError("Verified prefix index counts differ from its export receipt")
+    return results
+
+
+def copy_verified_prefix_frames(prefix, frames, work, key, bundle, time_basis):
+    images, times, provenance = {}, {}, {}
+    for frame in frames:
+        n = index(frame["frame_id"])
+        source = prefix.get((key, bundle, n))
+        if source is None:
+            raise ValueError(f"Reviewed frame is outside the verified prefix or annotation revision: {key} frame {n}")
+        timestamp = index(frame["ts_ms"])
+        actual = source["offsets"].get(time_basis)
+        if actual is None or source["source_times_ms"] != [timestamp] or abs(actual - timestamp * 1000) > 1000:
+            raise ValueError(f"Verified prefix timestamp disagrees at frame {n}")
+        if source["size"] != list(frame["display_size"]):
+            raise ValueError(f"Verified prefix dimensions disagree at frame {n}")
+        target = work / f"prefix-{n:08d}.jpg"
+        shutil.copyfile(source["jpeg"], target)
+        check_file(target, source["jpeg_sha256"])
+        with Image.open(target) as image:
+            if image.format != "JPEG" or image.size != tuple(source["size"]) or image.getexif().get(274, 1) not in (0, 1):
+                raise ValueError(f"Verified prefix JPEG has unexpected display geometry at frame {n}")
+            image.load()
+        images[n] = target
+        times[n] = str(Decimal(actual) / 1000)
+        provenance[n] = {
+            "video_frame_source": "verified_prefix_jpeg",
+            "verified_prefix_jpeg_sha256": source["jpeg_sha256"],
+            "verified_prefix_picture_checksum": source["picture_checksum"],
+        }
+    return images, times, provenance
+
+
 def training_photo(source, path, size):
     with source.open("rb") as stream, Image.open(stream) as image:
         orientation = image.getexif().get(274, 1)
@@ -262,7 +396,8 @@ def write_lossless_training_frame(source, target, display_size, stored_size):
         raise ValueError(f"Lossless WebP changed the training input pixels: {source.name}")
 
 
-def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps):
+def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *, video_prefix=None):
+    video_prefix = video_prefix or {}
     seen = set()
     for review in plans:
         key, relative, bundle_path, source, bundle, annotations, provenance = version(args.archive, review)
@@ -302,12 +437,19 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps):
         with tempfile.TemporaryDirectory(dir=stage) as directory:
             work = Path(directory)
             video_timing = {}
+            frame_provenance = {}
             if kind == "VIDEO":
                 time_basis = review.get("video_time_basis", "first_decoded_frame")
                 if time_basis == "container_start":
                     video_timing["video_time_basis_evidence"] = evidence(review.get("video_time_basis_evidence"))
                 video_timing["video_time_basis"] = time_basis
-                images, times = video_frames(source, frames, work, time_basis=time_basis)
+                prefix = video_prefix.get(review["media_sha256"])
+                if prefix is None:
+                    images, times = video_frames(source, frames, work, time_basis=time_basis)
+                else:
+                    images, times, frame_provenance = copy_verified_prefix_frames(
+                        prefix, frames, work, key, review["bundle_sha256"], time_basis,
+                    )
             else:
                 path = work / "photo.jpg"
                 training_photo(source, path, frames[0]["display_size"])
@@ -324,7 +466,7 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps):
                     "filename_match_clearance": filename_clearance,
                     "annotation_bundle": str(saved.relative_to(stage)), "annotation_hashes": provenance,
                     "archive_bundle_path": str(relative), "reviewed_frame": frame, "decoded_timestamp_ms": times[n],
-                    **video_timing,
+                    **video_timing, **frame_provenance.get(n, {}),
                 }
         after = source.stat()
         if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
@@ -559,6 +701,9 @@ def freeze(args, stage):
         identity_manifest = photo_identity / "photo-display-identity-groups.jsonl.gz"
         inputs["photo_identity_receipt"] = identity_receipt
         inputs["photo_identity_groups"] = identity_manifest
+    prefix_root = getattr(args, "verified_video_prefix", None)
+    prefix_inputs = verified_prefix_inputs(prefix_root) if prefix_root is not None else {}
+    inputs.update(prefix_inputs)
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
     if photo_identity is not None:
         photo_members, display_groups = photo_identity_groups(identity_receipt, identity_manifest)
@@ -597,6 +742,7 @@ def freeze(args, stage):
     if missing:
         raise ValueError("Missing reviewed split declarations: " + ", ".join(missing))
 
+    video_prefix = verified_prefix_index(prefix_inputs) if prefix_inputs else {}
     old_rows = check_file(args.legacy_partitions / "legacy-partitions.jsonl.gz", old["files"]["legacy-partitions.jsonl.gz"])
     overlaps = check_file(args.legacy_partitions / "archive-photo-overlap.jsonl.gz", old["files"]["archive-photo-overlap.jsonl.gz"])
     plans = records(args.accepted, compressed=archive_compressed)
@@ -610,7 +756,7 @@ def freeze(args, stage):
     for split in SPLITS:
         (stage / "images" / split).mkdir(parents=True)
         (stage / "labels" / split).mkdir(parents=True)
-    new_samples = approved_archive(args, plans, stage, registry, class_ids, photo_overlaps)
+    new_samples = approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix)
     counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
     with (
         gzip.open(stage / "manifest.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as manifest,
@@ -659,6 +805,12 @@ def freeze(args, stage):
             shutil.copyfile(inputs[key], stage / name)
             check_file(stage / name, input_hashes[key])
             artifacts += (name,)
+    for key, path in prefix_inputs.items():
+        name = f"metadata/{key}{''.join(path.suffixes)}"
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, stage / name)
+        check_file(stage / name, input_hashes[key])
+        artifacts += (name,)
     receipt = {
         "purpose": "comparison", "status": "frozen",
         "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -683,6 +835,7 @@ def main():
         parser.add_argument(f"--{option}", type=Path, required=True)
     parser.add_argument("--capture-links", type=Path, help="Reviewed same-capture photo and video links")
     parser.add_argument("--photo-identity", type=Path, help="Completed reviewed displayed-photo identity audit directory")
+    parser.add_argument("--verified-video-prefix", type=Path, help="Completed verified prefix JPEG export directory")
     parser.add_argument("--compact-train-video", action="store_true",
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
     legacy = parser.add_mutually_exclusive_group(required=True)

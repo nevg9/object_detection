@@ -351,6 +351,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 索引及回执已按摘要同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/video-prefix-frame-review-input-20261129-071145/`。其中 27 帧对应 3 个已登记的独立测试候选视频，均对上原件和标注版本。JPEG 用于逐框复核，标签和正式划分按原标注或独立审阅证据验收。
 
+07:32 在正式导出入口实测读取 13 份原件的 2,125 条前缀帧证据。取一帧用隔离试验标签回放，导出 JPEG 与审核原图摘要一致。该帧的源标注时间为 167 毫秒，解码时刻为 166.665 毫秒，画面为 3840×2160。默认的全片严格解码在该原件上复现报错。两台机器的 15 项导出测试均通过。完整隔离数据集保留 5 份前缀证据并复验其摘要，得到 4 张训练、1 张验证和 2 张测试图。回执分别在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/verified-video-prefix-freeze-20261129-VgXHRQ/actual-prefix-probe.json` 和 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/verified-video-prefix-freeze-20261129-4bKwIY/fixture-cli-probe.json`。
+
 ### 2026-11-29 上游字段与冻结入口复核
 
 用此前归档的监测单元和两个鉴定日期进行两次限定范围的只读查询。返回的 28 条资源物种记录与台账里的最终鉴定逐条一致。270 个框的坐标单位仍为 `UNKNOWN`，均未提供可用参考尺寸。框数组和七项鉴定属性项保持各自的原始字段，没有逐框关联键。字段核对回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/upstream-label-schema-check-20261129-063529-G638kfEf/schema-receipt.json`。
@@ -390,6 +392,8 @@ python3 tools/pbiomon_classes.py extend \
 每个帧记录包含实际显示宽高 `display_size`、复核依据 `review_evidence` 和完整覆盖标记 `complete`。照片的 `frame_id` 和 `ts_ms` 均为 `null`。视频使用原始帧序与时间戳。每个框记录提供 `species_id`、源 `box_index`、已确认的 `attribute_index`、标准化 `species/gender/age`、`coordinate_evidence` 和 `association_evidence`。
 
 视频 `ts_ms` 默认以首个解码显示帧为零。已核准以容器起点为零的资源，复核输入需写入 `video_time_basis: container_start` 和 `video_time_basis_evidence`。导出清单随视频帧记录所用基准，仍按原始帧号及该基准验收时间偏差。
+
+已逐框验收的异常原视频可以显式传 `--verified-video-prefix "$coded_frame_review_dir"`，其中目录是带 `coded-frame-review-index.jsonl.gz` 的已验收前缀 JPEG 导出目录。原视频、获批帧对应的 JPEG、目录回执及其上级目录的前缀证据须在导出机可读。导出器校验原件摘要、标注版本、帧号、已确认时基、画面尺寸和 JPEG 摘要，将逐帧来源及画面校验值写入清单，将 5 份证据写入冻结回执。原件默认走全片严格解码。
 
 框坐标可提供显示像素 `xyxy`，或明确审核通过的 `coordinate_space`。照片的 `raw_65536` 和 `raw_pixels` 分别指定旧标尺和原图像素，程序依据实际照片 EXIF 同步旋转框与图。`display_pixels` 适用于已核对在显示图或解码帧上的像素坐标。导出清单记录计算结果。独立补标的框或属性将对应下标填为 `null` 并附依据。
 

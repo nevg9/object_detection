@@ -1,4 +1,4 @@
-"""Check video timing, compact training frames, and capture groups during export."""
+"""Check image identity, reviewed video frames, and capture groups during export."""
 
 from collections import Counter, defaultdict
 import gzip
@@ -11,9 +11,12 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from pbiomon_freeze_dataset import (
-    add_samples, capture_link_groups, freeze, photo_identity_groups, validate_capture_splits, video_frames,
+    add_samples, capture_link_groups, copy_verified_prefix_frames, freeze, photo_identity_groups,
+    validate_capture_splits, verified_prefix_index, verified_prefix_inputs, video_frames,
 )
 from pbiomon_sync import resource_key
 from pbiomon_train import checksum
@@ -247,6 +250,97 @@ class VideoTimingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing container_start timestamp"):
                 video_frames(Path("test.mp4"), frames, Path(directory), time_basis="container_start")
         self.assertEqual(commands.call_count, 1)
+
+
+class VerifiedVideoPrefixTests(unittest.TestCase):
+    media = "a" * 64
+    bundle = "b" * 64
+    key = resource_key("VIDEO", "clip")
+    frame = {"frame_id": 2, "ts_ms": 85, "display_size": [64, 48]}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.work = root / "work"
+        self.work.mkdir()
+        export = root / "export"
+        export.mkdir()
+        self.inputs = verified_prefix_inputs(export)
+        self.jpeg = export / "frame.jpg"
+        Image.new("RGB", (64, 48)).save(self.jpeg)
+        self.jpeg_digest = checksum(self.jpeg)
+        self.write_record("video_prefix_timing", {
+            "status": "strict_clean_prefix_has_timing_candidates", "media_sha256": self.media,
+            "verified_clean_prefix_frames": 3, "resource_evidence": [{
+                "resource_key": self.key, "resource_id": "clip", "bundle_sha256": self.bundle,
+                "common_time_bases_in_prefix": ["container_start"], "frames": [{
+                    "frame_id": 2, "source_timestamps_ms": [85], "relative_container_us": 85300,
+                    "coded_width": 64, "coded_height": 48, "ffmpeg_picture_checksum": "C7AC9AF9",
+                    "compatible_time_bases": ["container_start"],
+                }],
+            }],
+        })
+        self.write_record("video_prefix_frame_index", {
+            "media_sha256": self.media, "frame_id": 2, "coded_size": [64, 48],
+            "source_picture_checksum": "C7AC9AF9", "jpeg_path": self.jpeg.name, "jpeg_sha256": self.jpeg_digest,
+            "source_references": [{
+                "resource_key": self.key, "resource_id": "clip", "bundle_sha256": self.bundle,
+                "raw_source_times_ms": [85], "time_basis_candidates": ["container_start"],
+            }],
+        })
+        timing = self.inputs["video_prefix_timing"]
+        receipt = self.inputs["video_prefix_receipt"]
+        receipt.write_text(json.dumps({
+            "status": "corrupt_video_prefix_feasibility_checked", "files": {timing.name: checksum(timing)},
+        }))
+        self.header = {
+            "status": "prefix_visual_header_and_eval_references_rechecked",
+            "prefix_evidence_receipt_sha256": checksum(receipt), "format_rows": [{
+                "media_sha256": self.media, "header_outcome": "clean_header_read",
+                "streams": [{"rotation_tag": None, "display_matrix_present": False}],
+            }],
+        }
+        self.inputs["video_prefix_header"].write_text(json.dumps(self.header))
+        frame_index = self.inputs["video_prefix_frame_index"]
+        self.inputs["video_prefix_export_receipt"].write_text(json.dumps({
+            "status": "strict_prefix_candidate_jpeg_export_checked",
+            "prefix_evidence_receipt_sha256": checksum(receipt),
+            "verified_unique_candidate_images": 1, "verified_source_frame_refs": 1,
+            "files": {frame_index.name: checksum(frame_index)},
+        }))
+
+    def write_record(self, key, row):
+        with gzip.open(self.inputs[key], "wt", encoding="utf-8") as output:
+            output.write(json.dumps(row) + "\n")
+
+    def test_copies_only_matching_verified_frames(self):
+        prefix = verified_prefix_index(self.inputs)[self.media]
+        images, times, provenance = copy_verified_prefix_frames(
+            prefix, [self.frame], self.work, self.key, self.bundle, "container_start",
+        )
+        self.assertEqual(checksum(images[2]), self.jpeg_digest)
+        self.assertEqual(times, {2: "85.3"})
+        self.assertEqual(provenance[2]["verified_prefix_picture_checksum"], "C7AC9AF9")
+        cases = (
+            (self.frame, "c" * 64, "container_start", "annotation revision"),
+            ({**self.frame, "frame_id": 3}, self.bundle, "container_start", "outside the verified prefix"),
+            ({**self.frame, "ts_ms": 86}, self.bundle, "container_start", "timestamp disagrees"),
+            ({**self.frame, "display_size": [48, 64]}, self.bundle, "container_start", "dimensions disagree"),
+            (self.frame, self.bundle, "first_decoded_frame", "timestamp disagrees"),
+        )
+        for frame, bundle, basis, error in cases:
+            with self.subTest(frame=frame, bundle=bundle, basis=basis), self.assertRaisesRegex(ValueError, error):
+                copy_verified_prefix_frames(prefix, [frame], self.work, self.key, bundle, basis)
+        self.jpeg.write_bytes(b"changed frame")
+        with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+            copy_verified_prefix_frames(prefix, [self.frame], self.work, self.key, self.bundle, "container_start")
+
+    def test_rejects_unverified_display_orientation(self):
+        self.header["format_rows"][0]["streams"][0]["display_matrix_present"] = True
+        self.inputs["video_prefix_header"].write_text(json.dumps(self.header))
+        with self.assertRaisesRegex(ValueError, "Unverified display orientation"):
+            verified_prefix_index(self.inputs)
 
 
 class CompactTrainingVideoTests(unittest.TestCase):
