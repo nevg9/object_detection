@@ -335,6 +335,14 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 06:57 完成当时已报告的 6 份异常原件的严格复验。原件摘要均与任务清单一致，FFmpeg 严格解码复现全部报错。涉及的 711 个源标注帧进入源视频异常复核。逐原件定位清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/strict-error-replay-20261129-065641-zSxT4azY/replays.jsonl`。
 
+### 2026-11-29 已解码视频的逐框复核证据
+
+07:03 快照覆盖已有回执的 1,901 份原视频。1,891 份通过原件摘要和解码检查，对应 1,924 个归档视频资源和 274,501 条源帧引用。按归档资源和不可变标注摘要对齐逐框清单，逐帧复核源时间、以首个解码帧及容器起点为零的偏移和编码宽高。1,923 个资源的两个时钟起点数值相同，其余 1 个是此前核验的容器起点样本。本快照中的源帧时序和编码尺寸未报告额外异常。
+
+时序证据及摘要已同步至 `image2:/mnt/data2/pbiomon-training-v1/preflight/video-reference-review-input-20261129-070317/`，其中 1,491 个独立测试候选逐条对上原件与标注版本。证据按 `approval_header` 引用原来的复核清单，`frames` 的列定义在同目录回执。逐框几何和小类属性仍按原始标注或人工复核证据验收。
+
+当时报告解码错误的 10 份原视频均已用严格 FFmpeg 复现，复用 6 份此前回执，新增 4 份复验，涉及 2,662 条源帧引用。异常列表和生成脚本位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/clock-review-snapshot-20261129-070317-DCIDAFMv/`。
+
 ### 2026-11-29 上游字段与冻结入口复核
 
 用此前归档的监测单元和两个鉴定日期进行两次限定范围的只读查询。返回的 28 条资源物种记录与台账里的最终鉴定逐条一致。270 个框的坐标单位仍为 `UNKNOWN`，均未提供可用参考尺寸。框数组和七项鉴定属性项保持各自的原始字段，没有逐框关联键。字段核对回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/upstream-label-schema-check-20261129-063529-G638kfEf/schema-receipt.json`。
