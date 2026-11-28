@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import datetime as dt
 import fcntl
 import gzip
@@ -176,18 +176,35 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
     return labels, {**frame, "boxes": resolved_boxes}
 
 
-def video_frames(source, frames, work):
+def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
+    entries = "frame=best_effort_timestamp_time"
+    if time_basis == "container_start":
+        entries += ":format=start_time"
+    elif time_basis != "first_decoded_frame":
+        raise ValueError(f"Unsupported video time basis: {time_basis}")
     probe = subprocess.run([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
-        "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", str(source),
+        "-show_entries", entries, "-of", "json", str(source),
     ], check=True, capture_output=True, text=True)
     if probe.stderr:
         raise ValueError(f"Video frame probe reported a decoding error: {source.name}")
-    times = json.loads(probe.stdout)["frames"]
-    start = Decimal(times[0]["best_effort_timestamp_time"])
+    timing = json.loads(probe.stdout)
+    times = timing.get("frames", [])
+    if not times:
+        raise ValueError(f"No decoded video frames: {source.name}")
+    timestamp = (timing.get("format", {}).get("start_time") if time_basis == "container_start"
+                 else times[0].get("best_effort_timestamp_time"))
+    try:
+        start = Decimal(timestamp if timestamp is not None else "NaN")
+    except InvalidOperation as error:
+        raise ValueError(f"Invalid {time_basis} timestamp: {source.name}") from error
+    if not start.is_finite():
+        raise ValueError(f"Missing {time_basis} timestamp: {source.name}")
     offsets = {}
     for frame in frames:
         n = index(frame["frame_id"])
+        if n >= len(times):
+            raise ValueError(f"Reviewed frame is outside the decoded video: {n}")
         actual = (Decimal(times[n]["best_effort_timestamp_time"]) - start) * 1000
         if abs(actual - index(frame["ts_ms"])) > 1:
             raise ValueError(f"Decoded video timestamp disagrees at frame {n}")
@@ -261,8 +278,13 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps):
             raise ValueError(f"Annotation snapshot changed while copying: {key}")
         with tempfile.TemporaryDirectory(dir=stage) as directory:
             work = Path(directory)
+            video_timing = {}
             if kind == "VIDEO":
-                images, times = video_frames(source, frames, work)
+                time_basis = review.get("video_time_basis", "first_decoded_frame")
+                if time_basis == "container_start":
+                    video_timing["video_time_basis_evidence"] = evidence(review.get("video_time_basis_evidence"))
+                video_timing["video_time_basis"] = time_basis
+                images, times = video_frames(source, frames, work, time_basis=time_basis)
             else:
                 path = work / "photo.jpg"
                 training_photo(source, path, frames[0]["display_size"])
@@ -279,6 +301,7 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps):
                     "filename_match_clearance": filename_clearance,
                     "annotation_bundle": str(saved.relative_to(stage)), "annotation_hashes": provenance,
                     "archive_bundle_path": str(relative), "reviewed_frame": frame, "decoded_timestamp_ms": times[n],
+                    **video_timing,
                 }
         after = source.stat()
         if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
