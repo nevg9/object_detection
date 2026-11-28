@@ -333,6 +333,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 将无独立测试候选引用的 2,030 份原视频加入独立工作进程。两个进程沿用同一份 9,110 份原件清单及同一解码逻辑，按视频 SHA256 写逐原件回执。已完成的同摘要结果可直接复用，进度以唯一原件回执为准。辅助进度写入同目录的 `tail-status.json`。
 
+07:33 完成这批 2,030 份原视频的检查。随后从尚待检查的独立评估候选清单末段取 1,700 份并行核验，同一原件回执供主进程复用。该批状态位于任务目录下的 `evaluation-video-suffix-20261129-q42Zmj/status.json`。
+
 06:57 完成当时已报告的 6 份异常原件的严格复验。原件摘要均与任务清单一致，FFmpeg 严格解码复现全部报错。涉及的 711 个源标注帧进入源视频异常复核。逐原件定位清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/strict-error-replay-20261129-065641-zSxT4azY/replays.jsonl`。
 
 ### 2026-11-29 已解码视频的逐框复核证据
@@ -353,9 +355,19 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 07:32 在正式导出入口实测读取 13 份原件的 2,125 条前缀帧证据。取一帧用隔离试验标签回放，导出 JPEG 与审核原图摘要一致。该帧的源标注时间为 167 毫秒，解码时刻为 166.665 毫秒，画面为 3840×2160。默认的全片严格解码在该原件上复现报错。两台机器的 15 项导出测试均通过。完整隔离数据集保留 5 份前缀证据并复验其摘要，得到 4 张训练、1 张验证和 2 张测试图。回执分别在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/verified-video-prefix-freeze-20261129-VgXHRQ/actual-prefix-probe.json` 和 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/verified-video-prefix-freeze-20261129-4bKwIY/fixture-cli-probe.json`。
 
+### 2026-11-29 帧结束时刻核验
+
+07:40 快照覆盖 4,587 份原视频，4,566 份通过原件摘要和解码检查，21 份严格重放复现解码错误。逐资源核验清单包含 4,607 行和 670,105 条源帧引用。原有 1,924 行逐行摘要相同，新增 2,683 行和 395,604 条源帧引用。其中已匹配的独立评估候选视频资源共 2,580 个。
+
+151 个 1440×1080、15 FPS 的视频资源共有 31,374 条帧引用。源帧号符合从零开始的解码序列，标注时刻比该帧解码起点晚 66.333–67 毫秒。58 个末帧的标注时刻恰好等于容器时长。进一步用 3 段原片和对应的不可变标注重放 1,157 条引用，按实际帧时长复算帧结束时刻，最大误差 0.334 毫秒。导出入口用隔离试验标签提取了 10 秒原视频的第 149 帧，JPEG 摘要与独立提取的末帧一致。两台机器的 17 项导出测试均通过。
+
+时序、异常、帧结束时刻和接口字段证据已按摘要同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/video-reference-review-input-20261129-074000/`。逐帧时基、框的参考画面和小类关联随原标注版本验收。
+
 ### 2026-11-29 上游字段与冻结入口复核
 
 用此前归档的监测单元和两个鉴定日期进行两次限定范围的只读查询。返回的 28 条资源物种记录与台账里的最终鉴定逐条一致。270 个框的坐标单位仍为 `UNKNOWN`，均未提供可用参考尺寸。框数组和七项鉴定属性项保持各自的原始字段，没有逐框关联键。字段核对回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/upstream-label-schema-check-20261129-063529-G638kfEf/schema-receipt.json`。
+
+07:42 在一次只读事务中全检已落盘资源的 563,010 条鉴定记录，并复算每条标注摘要。2,087,130 个框的坐标单位均为 `UNKNOWN`，没有提供参考宽高。框与鉴定属性项均未输出逐框关联字段。18 条照片鉴定记录缺少 `attributes`，其他记录的鉴定项保持原七项字段。全检回执位于本次复核输入的 `source-fields/receipt.json`。
 
 正式冻结入口前移了已有的划分要求。在读取旧图库分组数据和写入派生图之前，检查历史回归测试、新库训练、独立新库测试及验证划分的审批声明。实际清单有 11 张新库训练审批、12 张旧库回归测试审批。入口用了 0.125 秒判定缺少独立新库测试及验证审批。正式冻结仍逐样本校验原件、审阅标签和划分独立性。10 项导出相关测试通过，完整隔离样例仍导出 4 张训练图、1 张验证图和 2 张测试图。回执在 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/freeze-split-readiness-20261129-063805-w1AOU3Zg/verification.json`。
 
@@ -392,6 +404,8 @@ python3 tools/pbiomon_classes.py extend \
 每个帧记录包含实际显示宽高 `display_size`、复核依据 `review_evidence` 和完整覆盖标记 `complete`。照片的 `frame_id` 和 `ts_ms` 均为 `null`。视频使用原始帧序与时间戳。每个框记录提供 `species_id`、源 `box_index`、已确认的 `attribute_index`、标准化 `species/gender/age`、`coordinate_evidence` 和 `association_evidence`。
 
 视频 `ts_ms` 默认以首个解码显示帧为零。已核准以容器起点为零的资源，复核输入需写入 `video_time_basis: container_start` 和 `video_time_basis_evidence`。导出清单随视频帧记录所用基准，仍按原始帧号及该基准验收时间偏差。
+
+已核准使用当前帧结束时间的资源，填 `video_time_basis: frame_end` 和 `video_time_basis_evidence`。导出器以首个显示帧的起点为零，用该帧的解码时间加原帧时长核对 `ts_ms`，按原 `frame_id` 提取画面。冻结清单记录时间基准及依据。
 
 已逐框验收的异常原视频可以显式传 `--verified-video-prefix "$coded_frame_review_dir"`，其中目录是带 `coded-frame-review-index.jsonl.gz` 的已验收前缀 JPEG 导出目录。原视频、获批帧对应的 JPEG、目录回执及其上级目录的前缀证据须在导出机可读。导出器校验原件摘要、标注版本、帧号、已确认时基、画面尺寸和 JPEG 摘要，将逐帧来源及画面校验值写入清单，将 5 份证据写入冻结回执。原件默认走全片严格解码。
 

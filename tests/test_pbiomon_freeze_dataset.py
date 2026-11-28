@@ -211,7 +211,7 @@ class PhotoIdentityTests(unittest.TestCase):
 
 
 class VideoTimingTests(unittest.TestCase):
-    def media_commands(self, container_start="0.000000"):
+    def media_commands(self, container_start="0.000000", *, frame_durations=False):
         def run(command, **_options):
             if command[0] == "ffprobe":
                 timing = {"frames": [
@@ -220,6 +220,10 @@ class VideoTimingTests(unittest.TestCase):
                 ]}
                 if "format=start_time" in command[command.index("-show_entries") + 1]:
                     timing["format"] = {"start_time": container_start}
+                if frame_durations:
+                    self.assertIn("duration_time,pkt_duration_time", command[command.index("-show_entries") + 1])
+                    timing["frames"][0]["pkt_duration_time"] = "0.049494"
+                    timing["frames"][1]["duration_time"] = "0.067000"
                 return SimpleNamespace(stdout=json.dumps(timing), stderr="")
             self.assertEqual(command[0], "ffmpeg")
             Path(command[-1] % 0).touch()
@@ -249,6 +253,22 @@ class VideoTimingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, self.media_commands(None) as commands:
             with self.assertRaisesRegex(ValueError, "Missing container_start timestamp"):
                 video_frames(Path("test.mp4"), frames, Path(directory), time_basis="container_start")
+        self.assertEqual(commands.call_count, 1)
+
+    def test_frame_end_timeline_extracts_the_labeled_indices_including_the_last_frame(self):
+        frames = [{"frame_id": 0, "ts_ms": 49}, {"frame_id": 1, "ts_ms": 116}]
+        with tempfile.TemporaryDirectory() as directory, self.media_commands(frame_durations=True):
+            work = Path(directory)
+            images, times = video_frames(Path("test.mp4"), frames, work, time_basis="frame_end")
+            self.assertEqual(times, {0: "49.494000", 1: "116.494000"})
+            self.assertEqual(list(images), [0, 1])
+            self.assertEqual((work / "frames.filter").read_text(), r"select=eq(n\,0)+eq(n\,1)")
+
+    def test_frame_end_timeline_requires_a_duration(self):
+        frames = [{"frame_id": 1, "ts_ms": 116}]
+        with tempfile.TemporaryDirectory() as directory, self.media_commands() as commands:
+            with self.assertRaisesRegex(ValueError, "Missing valid duration for frame-end timestamp"):
+                video_frames(Path("test.mp4"), frames, Path(directory), time_basis="frame_end")
         self.assertEqual(commands.call_count, 1)
 
 

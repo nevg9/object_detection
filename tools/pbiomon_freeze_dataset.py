@@ -181,6 +181,8 @@ def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
     entries = "frame=best_effort_timestamp_time"
     if time_basis == "container_start":
         entries += ":format=start_time"
+    elif time_basis == "frame_end":
+        entries += ",duration_time,pkt_duration_time"
     elif time_basis != "first_decoded_frame":
         raise ValueError(f"Unsupported video time basis: {time_basis}")
     probe = subprocess.run([
@@ -206,7 +208,19 @@ def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
         n = index(frame["frame_id"])
         if n >= len(times):
             raise ValueError(f"Reviewed frame is outside the decoded video: {n}")
-        actual = (Decimal(times[n]["best_effort_timestamp_time"]) - start) * 1000
+        decoded = times[n]
+        actual = (Decimal(decoded["best_effort_timestamp_time"]) - start) * 1000
+        if time_basis == "frame_end":
+            duration = decoded.get("duration_time")
+            if duration in (None, "N/A"):
+                duration = decoded.get("pkt_duration_time")
+            try:
+                interval = Decimal(duration if duration is not None else "NaN")
+            except InvalidOperation as error:
+                raise ValueError(f"Invalid duration for frame-end timestamp at frame {n}") from error
+            if not interval.is_finite() or interval <= 0:
+                raise ValueError(f"Missing valid duration for frame-end timestamp at frame {n}")
+            actual += interval * 1000
         if abs(actual - index(frame["ts_ms"])) > 1:
             raise ValueError(f"Decoded video timestamp disagrees at frame {n}")
         offsets[n] = str(actual)
@@ -440,7 +454,7 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
             frame_provenance = {}
             if kind == "VIDEO":
                 time_basis = review.get("video_time_basis", "first_decoded_frame")
-                if time_basis == "container_start":
+                if time_basis in ("container_start", "frame_end"):
                     video_timing["video_time_basis_evidence"] = evidence(review.get("video_time_basis_evidence"))
                 video_timing["video_time_basis"] = time_basis
                 prefix = video_prefix.get(review["media_sha256"])
