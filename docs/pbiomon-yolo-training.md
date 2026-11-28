@@ -258,6 +258,7 @@ image2 的 T4 隔离测试用现网权重和 A、B、C 短测权重读取同一�
 
 - 在 41,002 张照片和 7,191 个已筛选视频中，按监测单元、可解析的相机前缀及原始拍摄时间匹配出 17,337 对候选。5,867 对的相机前缀和视频起始秒一致，11,461 对在同相机的视频时段内，另有 9 对仅监测单元和秒值一致。候选清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/late-media-event-overlap-20261129-031541/`。
 - 对 18 对候选实际解码原片并比较相机画面和现场时刻。13 对属于同一拍摄事件，4 对的相机视角不同，另有一个视频的完整解码报错。已核验的同事件照片和视频在正式划分时使用同一组，逐框小类及其关联仍按原始标注依据验收。回执在 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/cross-media-original-sample-20261129-031856/`。
+- 将 13 对关系及源回执同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/capture-link-input-20261129-031856/`。26 份媒体摘要均与归档台账一致。新增的冻结校验在隔离混合集上拦截了把同一拍摄事件分到两集的输入，成功导出的 4 张训练图、1 张验证图和 2 张测试图通过了冻结回执校验。测试回执位于 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/capture-link-freeze-validation-20261129/proof.json`。
 
 ### 对比结论
 
@@ -275,6 +276,8 @@ python3 tools/pbiomon_classes.py extend \
 
 在可读取两份源媒体的训练机器上导出，保留快照标注、逐类图片及框数、排除记录、逐样本摘要和旧场景／新场景测试清单。新库复核输入为 JSONL，每行对应一个资源，包含 `type`、`resource_id`、`media_sha256`、`bundle_sha256`、`split`、`group_id` 和 `frames`。统一拍摄事件或近重复组使用同一个 `group_id`，验证和测试记录提供对历史训练暴露的核对证据。与历史训练同名的照片另附内容复核证据。
 
+用 `--capture-links` 提供照片和视频的同拍摄事件复核清单，支持 JSONL 和 gzip 文件。导出器读取 `review` 为 `same_capture_event` 且有 `review_evidence` 的关系，按两端的资源键和原媒体 SHA256 校验。属于同一关系组的图片和视频帧必须位于同一划分，旧库中与该组媒体摘要一致的图片也遵守此约束。冻结清单记录 `capture_link_group`，回执校验 `metadata/` 中保留的复核证据副本。
+
 每个帧记录包含实际显示宽高 `display_size`、复核依据 `review_evidence` 和完整覆盖标记 `complete`。照片的 `frame_id` 和 `ts_ms` 均为 `null`。视频使用原始帧序与时间戳。每个框记录提供 `species_id`、源 `box_index`、已确认的 `attribute_index`、标准化 `species/gender/age`、`coordinate_evidence` 和 `association_evidence`。
 
 视频 `ts_ms` 默认以首个解码显示帧为零。已核准以容器起点为零的资源，复核输入需写入 `video_time_basis: container_start` 和 `video_time_basis_evidence`。导出清单随视频帧记录所用基准，仍按原始帧号及该基准验收时间偏差。
@@ -286,6 +289,7 @@ python3 tools/pbiomon_classes.py extend \
 ```bash
 "$training_python" tools/pbiomon_freeze_dataset.py \
   --archive "$archive_root" --accepted "$accepted_archive_reviews" \
+  --capture-links "$reviewed_capture_links" \
   --legacy-root "$legacy_root" --legacy-partitions "$partition_receipt_dir" \
   --legacy-test "$accepted_legacy_eval" --classes "$candidate_classes" \
   --out "$frozen_dataset"

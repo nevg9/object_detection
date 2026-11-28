@@ -20,7 +20,7 @@ from PIL import Image, ImageOps
 
 from pbiomon_classes import AGES, GENDERS, load_registry
 from pbiomon_legacy_partitions import emit, records
-from pbiomon_stage_legacy import check_cache, image_path as cached_image, ready_image
+from pbiomon_stage_legacy import check_cache, image_path as cached_image, media_key, ready_image
 from pbiomon_sync import digest, resource_key
 from pbiomon_train import check_file, checksum, local_child, write_json
 
@@ -339,11 +339,60 @@ def register(groups, key, split):
         raise ValueError(f"Source content or capture group crosses held-out splits: {key}")
 
 
+def capture_link_groups(path):
+    expected_media = {}
+    neighbors = defaultdict(set)
+    for row in records(path, compressed=path.suffix == ".gz"):
+        if row.get("review") != "same_capture_event":
+            continue
+        evidence(row.get("review_evidence"))
+        pair = []
+        for kind in ("photo", "video"):
+            key = media_key(row[f"{kind}_key"])
+            sha = media_key(row[f"{kind}_sha256"])
+            if expected_media.setdefault(key, sha) != sha:
+                raise ValueError(f"Capture links disagree about the media SHA256: {key}")
+            pair.append(sha)
+        photo, video = pair
+        neighbors[photo].add(video)
+        neighbors[video].add(photo)
+
+    groups = {}
+    for sha in neighbors:
+        if sha in groups:
+            continue
+        component, pending = {sha}, [sha]
+        while pending:
+            new = neighbors[pending.pop()] - component
+            component.update(new)
+            pending.extend(new)
+        groups.update(dict.fromkeys(component, digest(sorted(component))))
+    return expected_media, groups
+
+
+def validate_capture_splits(archive_reviews, expected_media, capture_groups):
+    splits = {}
+    for review in archive_reviews:
+        key = resource_key(review["type"], review["resource_id"])
+        sha = review["media_sha256"]
+        if key in expected_media and expected_media[key] != sha:
+            raise ValueError(f"Media SHA256 differs from its reviewed capture link: {key}")
+        if sha in capture_groups:
+            register(splits, ("capture_link", capture_groups[sha]), review["split"])
+    return splits
+
+
 def add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, class_count,
-                link_legacy=False):
+                link_legacy=False, capture_groups=None):
+    capture_groups = capture_groups or {}
     for key, split, origin, path, labels, metadata in samples:
-        register(groups, ("original", metadata["original_sha256"]), split)
+        original = metadata["original_sha256"]
+        register(groups, ("original", original), split)
         register(groups, ("event", metadata["group_id"]), split)
+        if original in capture_groups:
+            capture = capture_groups[original]
+            register(groups, ("capture_link", capture), split)
+            metadata = {**metadata, "capture_link_group": capture}
         normalized = set()
         for code, x, y, w, h in labels:
             if (
@@ -356,7 +405,6 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
         label_text = "".join(f"{code} {x:.10g} {y:.10g} {w:.10g} {h:.10g}\n"
                              for code, x, y, w, h in sorted(normalized))
         signature = digest(label_text)
-        original = metadata["original_sha256"]
         frame = metadata.get("reviewed_frame", {}).get("frame_id")
         source_identity = ("source", original, frame)
         if source_identity in images_seen:
@@ -414,7 +462,16 @@ def freeze(args, stage):
         "archive_reviews": args.accepted, "legacy_partitions": legacy_receipt,
         "legacy_regression_reviews": args.legacy_test, "class_registry": args.classes,
     }
+    capture_links = getattr(args, "capture_links", None)
+    if capture_links is not None:
+        inputs["capture_links"] = capture_links
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
+    archive_compressed = args.accepted.suffix == ".gz"
+    groups, capture_groups = {}, {}
+    if capture_links is not None:
+        expected_media, capture_groups = capture_link_groups(capture_links)
+        groups = validate_capture_splits(records(args.accepted, compressed=archive_compressed),
+                                         expected_media, capture_groups)
     registry, class_ids, _ = load_registry(args.classes)
     old = json.loads(legacy_receipt.read_bytes())
     if old["status"] != "candidate_partitions":
@@ -430,7 +487,7 @@ def freeze(args, stage):
         old_approvals[sha] = (split, evidence(row["exposure_evidence"]))
     if not old_approvals:
         raise ValueError("The historic regression set needs at least one accepted sample")
-    plans = records(args.accepted, compressed=args.accepted.suffix == ".gz")
+    plans = records(args.accepted, compressed=archive_compressed)
     first = next(plans, None)
     if first is None:
         raise ValueError("No approved archive data")
@@ -440,7 +497,7 @@ def freeze(args, stage):
         (stage / "labels" / split).mkdir(parents=True)
     photo_overlaps = {row["resource_key"]: row for row in records(overlaps)}
     new_samples = approved_archive(args, chain((first,), plans), stage, registry, class_ids, photo_overlaps)
-    counters, groups, images_seen, lists = defaultdict(Counter), {}, {}, defaultdict(list)
+    counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
     with (
         gzip.open(stage / "manifest.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as manifest,
         gzip.open(stage / "excluded.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as excluded,
@@ -448,7 +505,7 @@ def freeze(args, stage):
         old_samples = legacy_samples(args, records(old_rows), old_approvals, excluded)
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
-                        link_legacy=args.legacy_media_cache is not None)
+                        link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups)
     if not counters["train"]["legacy"] or not lists["test-legacy"]:
         raise ValueError("The approved historic data needs training and regression samples")
     if not (counters["train"]["archive_photo"] + counters["train"]["archive_video"]) or not lists["test-archive"]:
@@ -469,6 +526,15 @@ def freeze(args, stage):
     write_json(stage / "data.yaml", {
         **{split: f"{split}.txt" for split in SPLITS}, "names": [row["name"] for row in registry],
     })
+    artifacts = (
+        "data.yaml", "classes.json", "manifest.jsonl.gz", "excluded.jsonl.gz", "class-counts.json",
+        "train.txt", "val.txt", "test.txt", "test-legacy.txt", "test-archive.txt",
+    )
+    if capture_links is not None:
+        name = "metadata/reviewed-capture-links.jsonl" + (".gz" if capture_links.suffix == ".gz" else "")
+        shutil.copyfile(capture_links, stage / name)
+        check_file(stage / name, input_hashes["capture_links"])
+        artifacts += (name,)
     write_json(stage / "receipt.json", {
         "purpose": "comparison", "status": "frozen",
         "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -477,10 +543,7 @@ def freeze(args, stage):
         "train_sources": {name: counters["train"][name] for name in ("legacy", "archive_photo", "archive_video")},
         "split_sources": {split: counters[split] for split in SPLITS},
         "duplicates_skipped": counters["duplicate"],
-        "files": {name: checksum(stage / name) for name in (
-            "data.yaml", "classes.json", "manifest.jsonl.gz", "excluded.jsonl.gz", "class-counts.json",
-            "train.txt", "val.txt", "test.txt", "test-legacy.txt", "test-archive.txt",
-        )},
+        "files": {name: checksum(stage / name) for name in artifacts},
     })
 
 
@@ -488,6 +551,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("archive", "accepted", "legacy-partitions", "legacy-test", "classes", "out"):
         parser.add_argument(f"--{option}", type=Path, required=True)
+    parser.add_argument("--capture-links", type=Path, help="Reviewed same-capture photo and video links")
     legacy = parser.add_mutually_exclusive_group(required=True)
     legacy.add_argument("--legacy-root", type=Path)
     legacy.add_argument("--legacy-media-cache", type=Path)

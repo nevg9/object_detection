@@ -1,4 +1,4 @@
-"""Check the video timestamp reference used during dataset export."""
+"""Check video timing and reviewed capture groups during dataset export."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,59 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from pbiomon_freeze_dataset import video_frames
+from pbiomon_freeze_dataset import add_samples, capture_link_groups, validate_capture_splits, video_frames
+from pbiomon_sync import resource_key
+
+
+class CaptureLinkTests(unittest.TestCase):
+    def review(self, kind, label, sha, split):
+        return {"type": kind, "resource_id": label, "media_sha256": sha * 64, "split": split}
+
+    def link(self, photo, video, status="same_capture_event"):
+        return {
+            "photo_key": resource_key("PHOTO", photo["resource_id"]), "photo_sha256": photo["media_sha256"],
+            "video_key": resource_key("VIDEO", video["resource_id"]), "video_sha256": video["media_sha256"],
+            "review": status, "review_evidence": "Confirmed capture fixture",
+        }
+
+    def groups(self, *links):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reviewed-captures.jsonl"
+            path.write_text("".join(json.dumps(link) + "\n" for link in links))
+            return capture_link_groups(path)
+
+    def test_reviewed_links_prevent_cross_split_via_a_duplicate_clip(self):
+        first = self.review("PHOTO", "first", "a", "train")
+        second = self.review("PHOTO", "second", "b", "test")
+        middle = self.review("VIDEO", "original-video", "c", "train")
+        alias = self.review("VIDEO", "duplicate-video", "c", "train")
+        unreviewed = self.review("PHOTO", "unreviewed", "d", "test")
+        expected, groups = self.groups(self.link(first, middle), self.link(second, alias),
+                                       self.link(unreviewed, middle, "different_camera_view"))
+
+        # The clip need not be selected for the two reviewed photos to share a split.
+        with self.assertRaisesRegex(ValueError, "capture group crosses"):
+            validate_capture_splits([first, second], expected, groups)
+        splits = validate_capture_splits([first, {**second, "split": "train"}, unreviewed], expected, groups)
+        self.assertEqual(splits, {("capture_link", groups[first["media_sha256"]]): "train"})
+        self.assertNotIn(unreviewed["media_sha256"], groups)
+
+    def test_changed_media_cannot_reuse_a_reviewed_link(self):
+        photo = self.review("PHOTO", "photo", "a", "train")
+        video = self.review("VIDEO", "video", "b", "train")
+        expected, groups = self.groups(self.link(photo, video))
+        with self.assertRaisesRegex(ValueError, "differs from its reviewed capture link"):
+            validate_capture_splits([{**photo, "media_sha256": "c" * 64}], expected, groups)
+
+    def test_copy_of_linked_photo_in_legacy_must_share_the_clip_split(self):
+        photo = self.review("PHOTO", "photo", "a", "train")
+        video = self.review("VIDEO", "video", "b", "test")
+        expected, groups = self.groups(self.link(photo, video))
+        splits = validate_capture_splits([video], expected, groups)
+        legacy = ("legacy", "train", "legacy", Path("unused.jpg"), [],
+                  {"original_sha256": photo["media_sha256"], "group_id": "legacy-99"})
+        with self.assertRaisesRegex(ValueError, "capture group crosses"):
+            add_samples([legacy], Path("."), None, None, {}, splits, {}, {}, 1, capture_groups=groups)
 
 
 class VideoTimingTests(unittest.TestCase):
