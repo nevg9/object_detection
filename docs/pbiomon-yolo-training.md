@@ -239,6 +239,8 @@ image2 的 T4 隔离测试用现网权重和 A、B、C 短测权重读取同一�
 - 79 份旧缓存副本按旧标尺叠加了 84 个框，另有一条原始坐标越界。缓存画面中可见平台水印。与新库的 5,247 份媒体比对后，逐对查看 20 对相似画面，原相机水印所示时刻均不同。73 张缓存还从画面水印提取了可用于检索的候选时刻，补查的 6 份归档媒体均未达到同图证据要求。比对回执在 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/native-cache-content-identity-20261129-024904/` 和 `image0:/mnt/data2/pbiomon-training-v1/preflight/evidence/native-cache-watermark-identity-20261129-025435/`。
 - 缓存比对中有 8 份归档 JPEG 的文件摘要与台账一致，完整解码时报告截断，均进入训练数据复核清单。20 对相似画面和截断记录在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/native-cache-comparison-20261129-0241/`。目前通过小类标签验收的新库照片为 11 张。
 
+- 08:11 从 `image3` 取回参与相似配对的 100 张旧备份原图，逐张校验摘要。对 364 对原图复算整幅画面和历史框区域的像素差异，覆盖此前没有同文件匹配的 88 张旧图。没有新增显示像素完全相同的配对。61 对的 EXIF 拍摄时间精确到秒后相同，两边均无亚秒值和图像唯一 ID。按整幅画面或框内相似度抽查 12 对同秒配对，可看到鸟的头尾位置和其他动物的位置发生变化。本批没有新增可确认复用的逐框标签。原图配对、局部放大图和回执在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/native-content-focused-review-20261129-toY6ig/`。
+
 ### 2026-11-29 照片解码复核
 
 - 旧下载校验对上述 8 份截断 JPEG 均通过格式检查。新下载和回执恢复的完成判定均加入照片像素解码。用同一批 8 份截断文件和 8 份正常原图进行只读回放，截断文件全部报 `invalid_image`，正常原图全部通过。下载与回执恢复相关的 61 项测试通过。 [下载校验规则](pbiomon-download.md#状态与完整性)
@@ -355,6 +357,10 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 07:32 在正式导出入口实测读取 13 份原件的 2,125 条前缀帧证据。取一帧用隔离试验标签回放，导出 JPEG 与审核原图摘要一致。该帧的源标注时间为 167 毫秒，解码时刻为 166.665 毫秒，画面为 3840×2160。默认的全片严格解码在该原件上复现报错。两台机器的 15 项导出测试均通过。完整隔离数据集保留 5 份前缀证据并复验其摘要，得到 4 张训练、1 张验证和 2 张测试图。回执分别在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/verified-video-prefix-freeze-20261129-VgXHRQ/actual-prefix-probe.json` 和 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/verified-video-prefix-freeze-20261129-4bKwIY/fixture-cli-probe.json`。
 
+07:56 把异常原件复核扩至 43 份。复用 14 份原件的回执，新增严格回放 29 份，得到 19 份原件的 619 个时序相符的可读帧。合并后的索引覆盖 32 份原件、2,744 张 JPEG，含 22 个独立评估候选资源的 646 帧。复用的 2,125 张 JPEG 逐文件核对摘要后引用同一份落盘数据，新图逐张核对解码画面校验值、尺寸和标注版本。
+
+正式导出器已读取合并索引并验证全部引用。JPEG 与回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/strict-prefix-review-incremental-20261129-FRzCTM/`。训练机索引和回执已在 `image2:/mnt/data2/pbiomon-training-v1/preflight/video-prefix-frame-review-input-20261129-075628/` 验证。框和小类标签仍按原件及版本逐帧验收。
+
 ### 2026-11-29 帧结束时刻核验
 
 07:40 快照覆盖 4,587 份原视频，4,566 份通过原件摘要和解码检查，21 份严格重放复现解码错误。逐资源核验清单包含 4,607 行和 670,105 条源帧引用。原有 1,924 行逐行摘要相同，新增 2,683 行和 395,604 条源帧引用。其中已匹配的独立评估候选视频资源共 2,580 个。
@@ -368,6 +374,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 用此前归档的监测单元和两个鉴定日期进行两次限定范围的只读查询。返回的 28 条资源物种记录与台账里的最终鉴定逐条一致。270 个框的坐标单位仍为 `UNKNOWN`，均未提供可用参考尺寸。框数组和七项鉴定属性项保持各自的原始字段，没有逐框关联键。字段核对回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/upstream-label-schema-check-20261129-063529-G638kfEf/schema-receipt.json`。
 
 07:42 在一次只读事务中全检已落盘资源的 563,010 条鉴定记录，并复算每条标注摘要。2,087,130 个框的坐标单位均为 `UNKNOWN`，没有提供参考宽高。框与鉴定属性项均未输出逐框关联字段。18 条照片鉴定记录缺少 `attributes`，其他记录的鉴定项保持原七项字段。全检回执位于本次复核输入的 `source-fields/receipt.json`。
+
+08:04 按上述缺字段记录的同一监测单元和原鉴定日期（2026-08-25 与 2026-09-04）逐页重查接口。两个日期的 310 条返回记录均已检查，18 个原资源与物种键均未在该查询范围返回。保留原归档版本并列待复核。逐记录回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/missing-attributes-source-recheck-20261129-f2R57T/receipt.json`。
 
 正式冻结入口前移了已有的划分要求。在读取旧图库分组数据和写入派生图之前，检查历史回归测试、新库训练、独立新库测试及验证划分的审批声明。实际清单有 11 张新库训练审批、12 张旧库回归测试审批。入口用了 0.125 秒判定缺少独立新库测试及验证审批。正式冻结仍逐样本校验原件、审阅标签和划分独立性。10 项导出相关测试通过，完整隔离样例仍导出 4 张训练图、1 张验证图和 2 张测试图。回执在 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/freeze-split-readiness-20261129-063805-w1AOU3Zg/verification.json`。
 
