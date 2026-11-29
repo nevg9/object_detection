@@ -373,6 +373,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 时序、异常、帧结束时刻和接口字段证据已按摘要同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/video-reference-review-input-20261129-074000/`。逐帧时基、框的参考画面和小类关联随原标注版本验收。
 
+09:38 将帧结束时刻的实际解码复验覆盖到全部 151 个资源。复用 3 份已有原片回执，对其余 148 份原片逐个读取解码帧时长。全部 31,374 条帧引用与帧结束时刻相符，最大误差为 0.334 毫秒。逐帧证据和回执已在 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-091245/frame-end-actual-20261129-093836/` 校验，可作为复核 `frame_end` 的依据。
+
 ### 2026-11-29 上游字段与冻结入口复核
 
 用此前归档的监测单元和两个鉴定日期进行两次限定范围的只读查询。返回的 28 条资源物种记录与台账里的最终鉴定逐条一致。270 个框的坐标单位仍为 `UNKNOWN`，均未提供可用参考尺寸。框数组和七项鉴定属性项保持各自的原始字段，没有逐框关联键。字段核对回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/upstream-label-schema-check-20261129-063529-G638kfEf/schema-receipt.json`。
@@ -409,6 +411,14 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 09:15 对 204 份异常原片的严格前段复验完成。142 份有可读、时序相符的前段，合计 6,461 条源帧引用。前段 JPEG 导出已启动，逐张复用之前的 4,512 张图片。第一批 136 份原片的后段核验同日完成，114 份含可严格解码的后段，确认 19,282 个不同帧及 19,378 条资源帧引用。另 68 份异常的后段核验及导出已开始。两批 JPEG 导出在 09:17 合计落盘 5,378 张，最终合并程序在 `combined-later-frame-export-20261129-TpcQ9d/`，等两批回执验证完成后按原件和帧号合并索引。
 
+09:22 全量异常前段已实际导出并绑定源标注。合计 6,418 张不同复核图，复用 4,512 张、新生成 1,906 张，涉及 6,461 条资源帧引用和 7,818 个原始框。索引、同版标注引用和回执已在 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-091245/prefix-recovery-20261129-092243/` 逐文件校验。JPEG 位于回执记录的 `image0` 导出目录。
+
+09:26 两批后段导出在单片回执提交后接续为 4 和 3 个工作线程。逐片校验、复用 25 份原件的已提交结果，共 9,118 张，归并程序已接上新的导出进程。接续回执在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/parallel-later-frame-export-20261129-sTfDNQ/handoff-receipt.json`。
+
+09:29 对 204 份异常原片的 38,520 条源帧引用完成前后段复验汇总。6,461 条通过前段核验，27,209 条通过后段核验，两者没有重复。可读的 33,670 条引用对应 33,531 个不同原件帧。还剩 4,850 条引用待排查，其中 4,301 条属于独立评估候选。技术清单 `unrecovered-source-frames.jsonl.gz` 及摘要已同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-091245/frame-recovery-coverage-20261129-092949/`，逐条记录原片、标注版本、帧号、原时刻及复验结果。
+
+09:45 两批后段 JPEG 导出及合并完成。165 份原片共导出 27,113 张后段复核图，逐条对齐 27,209 个资源帧引用及 35,370 个源框。复验核对了全量 JPEG 的路径和大小，并从每份原片各抽一张完整读取、复算摘要。已核验的 27,209 条后段引用均有对应 JPEG。前段和后段按同一原片摘要及标注版本验收，前后段证据合计覆盖 33,531 张不同复核图。合并后的 JPEG 位于 `image0` 全量核验目录的 `combined-later-frame-export-20261129-TpcQ9d/`，索引与回执已在 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-091245/later-recovery-20261129-094502/` 校验。
+
 ### 2026-11-29 同画面照片的划分和标签检查
 
 将已完成的照片像素核验接入正式冻结入口。按原件 SHA256 识别同一份文件，并用核验回执关联不同编码但显示像素完全相同的照片。同画面关系与已确认的同拍摄事件关系合并检查划分。已知与历史训练原图相同的关系组进入独立评估时，即使该历史来源本次未被选入，也会被拦截。同画面的审核标签一致时保留一份，标签冲突时进入复核。
@@ -418,6 +428,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 ### 对比结论
 
 三组的单机双卡接续和扩类入口已通过。原始备份已为部分新照片补齐逐对象证据。正式实验仍需完成其他新库候选的框和属性验收，并取得有逐框证据的新独立测试数据。冻结混合集和独立测试后执行现网基线和 A/B/C，每组记录数据版本、权重摘要、训练配置、吞吐、测试指标和实测延迟。
+
+09:47 将最终前段和后段索引、现有新库审批和旧库回归审批传给训练机的正式冻结入口。前置检查确认目前有 11 张新库训练审批和 12 张旧库回归审批，缺少独立新库测试和验证审批。本次仅运行前置检查，未生成正式数据集或启动训练。回执在 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/complete-recovery-freeze-readiness-20261129-jygNQ1/receipt.json`。
 
 ### 冻结后的执行入口
 
