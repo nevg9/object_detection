@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 import gzip
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -15,8 +16,9 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from pbiomon_freeze_dataset import (
-    add_samples, capture_link_groups, copy_verified_prefix_frames, freeze, photo_identity_groups,
-    validate_capture_splits, verified_prefix_index, verified_prefix_inputs, video_frames,
+    add_samples, capture_link_groups, copy_verified_video_frames, freeze, photo_identity_groups,
+    validate_capture_splits, verified_prefix_index, verified_prefix_inputs, verified_segment_index,
+    verified_segment_inputs, video_frames,
 )
 from pbiomon_sync import resource_key
 from pbiomon_train import checksum
@@ -336,7 +338,7 @@ class VerifiedVideoPrefixTests(unittest.TestCase):
 
     def test_copies_only_matching_verified_frames(self):
         prefix = verified_prefix_index(self.inputs)[self.media]
-        images, times, provenance = copy_verified_prefix_frames(
+        images, times, provenance = copy_verified_video_frames(
             prefix, [self.frame], self.work, self.key, self.bundle, "container_start",
         )
         self.assertEqual(checksum(images[2]), self.jpeg_digest)
@@ -344,23 +346,90 @@ class VerifiedVideoPrefixTests(unittest.TestCase):
         self.assertEqual(provenance[2]["verified_prefix_picture_checksum"], "C7AC9AF9")
         cases = (
             (self.frame, "c" * 64, "container_start", "annotation revision"),
-            ({**self.frame, "frame_id": 3}, self.bundle, "container_start", "outside the verified prefix"),
+            ({**self.frame, "frame_id": 3}, self.bundle, "container_start", "outside the verified frames"),
             ({**self.frame, "ts_ms": 86}, self.bundle, "container_start", "timestamp disagrees"),
             ({**self.frame, "display_size": [48, 64]}, self.bundle, "container_start", "dimensions disagree"),
             (self.frame, self.bundle, "first_decoded_frame", "timestamp disagrees"),
         )
         for frame, bundle, basis, error in cases:
             with self.subTest(frame=frame, bundle=bundle, basis=basis), self.assertRaisesRegex(ValueError, error):
-                copy_verified_prefix_frames(prefix, [frame], self.work, self.key, bundle, basis)
+                copy_verified_video_frames(prefix, [frame], self.work, self.key, bundle, basis)
         self.jpeg.write_bytes(b"changed frame")
         with self.assertRaisesRegex(ValueError, "Digest mismatch"):
-            copy_verified_prefix_frames(prefix, [self.frame], self.work, self.key, self.bundle, "container_start")
+            copy_verified_video_frames(prefix, [self.frame], self.work, self.key, self.bundle, "container_start")
 
     def test_rejects_unverified_display_orientation(self):
         self.header["format_rows"][0]["streams"][0]["display_matrix_present"] = True
         self.inputs["video_prefix_header"].write_text(json.dumps(self.header))
         with self.assertRaisesRegex(ValueError, "Unverified display orientation"):
             verified_prefix_index(self.inputs)
+
+
+class VerifiedVideoSegmentTests(unittest.TestCase):
+    def test_binds_exported_frames_to_a_successful_idr_replay(self):
+        media, bundle, failure = "a" * 64, "b" * 64, "c" * 64
+        key = resource_key("VIDEO", "clip")
+        anchor, number, timestamp = 8, 10, 333
+        segment = {
+            "anchor_frame_id": anchor, "last_verified_frame_id": number,
+            "strict_decoded_frames": 3, "requested_frames": [number],
+        }
+        source_frame = {
+            "frame_id": number, "source_timestamps_ms": [timestamp], "relative_container_us": 333333,
+            "packet_pts": [1, 3], "coded_width": 64, "coded_height": 48,
+            "ffmpeg_picture_checksum": "A17FEFA3", "verified_idr_anchor_frame_id": anchor,
+            "compatible_time_bases": ["container_start"],
+        }
+        resource = {"resource_id": "clip", "resource_key": key, "bundle_sha256": bundle}
+        approval = {"type": "VIDEO", "resource_id": "clip", "media_sha256": media, "bundle_sha256": bundle}
+        for strict_exit in (0, 1):
+            with self.subTest(strict_exit=strict_exit), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                inputs = verified_segment_inputs(root)
+                jpeg = root / "later.jpg"
+                Image.new("RGB", (64, 48)).save(jpeg)
+                selection = inputs["video_segment_selection"]
+                selection.write_text(json.dumps({"status": "after_error_originals_pinned", "audit_receipt_shas": {media: failure}}))
+                source = {
+                    "media_sha256": media, "status": "strict_after_error_segments_verified",
+                    "all_packet_pts_match_display_order": True, "audit_failure_receipt_sha256": failure,
+                    "first_strict_error_boundary": 5, "true_idr_frames": [0, anchor], "verified_segments": [segment],
+                    "trials": [{"anchor_frame": anchor, "trials": [{
+                        "until_frame": number, "strict_exit": strict_exit, "returned_frames": 3,
+                        "source_picture_checksums_match": True, "verified": True,
+                    }]}],
+                    "verified_source_resources": [{**resource, "common_time_bases": ["container_start"], "frames": [source_frame]}],
+                }
+                raw = (json.dumps(source) + "\n").encode()
+                source_digest = hashlib.sha256(raw).hexdigest()
+                with gzip.open(inputs["video_segment_source_results"], "wb") as stream:
+                    stream.write(raw)
+                manifest = inputs["video_segment_frame_index"]
+                with gzip.open(manifest, "wt", encoding="utf-8") as stream:
+                    stream.write(json.dumps({
+                        "media_sha256": media, "frame_id": number, "decoded_coded_size": [64, 48],
+                        "packet_pts": [1, 3], "source_picture_checksum": "A17FEFA3", "verified_seek_segment": segment,
+                        "jpeg_path": jpeg.name, "jpeg_sha256": checksum(jpeg), "source_segment_result_sha256": source_digest,
+                        "source_references": [{"approval_header": approval, "resource_key": key,
+                                               "source_timestamps_ms": [timestamp], "compatible_time_bases": ["container_start"]}],
+                    }) + "\n")
+                inputs["video_segment_export_receipt"].write_text(json.dumps({
+                    "status": "strict_idr_later_frame_images_verified", "source_scan_selection_sha256": checksum(selection),
+                    "source_segment_receipt_sha256": {media: source_digest}, "source_originals": 1,
+                    "reference_images": 1, "source_frame_references": 1, "files": {manifest.name: checksum(manifest)},
+                }))
+                if strict_exit:
+                    with self.assertRaisesRegex(ValueError, "Unverified IDR replay"):
+                        verified_segment_index(inputs)
+                    continue
+                references = verified_segment_index(inputs)[media]
+                frame = {"frame_id": number, "ts_ms": timestamp, "display_size": [64, 48]}
+                images, times, provenance = copy_verified_video_frames(references, [frame], root, key, bundle, "container_start")
+                self.assertEqual(checksum(images[number]), checksum(jpeg))
+                self.assertEqual(times, {number: "333.333"})
+                self.assertEqual(provenance[number]["video_frame_source"], "verified_segment_jpeg")
+                self.assertEqual(provenance[number]["verified_segment_idr_frame_id"], anchor)
+                self.assertEqual(provenance[number]["verified_segment_receipt_sha256"], source_digest)
 
 
 class CompactTrainingVideoTests(unittest.TestCase):

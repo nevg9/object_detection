@@ -337,6 +337,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 07:33 完成这批 2,030 份原视频的检查。随后从尚待检查的独立评估候选清单末段取 1,700 份并行核验，同一原件回执供主进程复用。该批状态位于任务目录下的 `evaluation-video-suffix-20261129-q42Zmj/status.json`。
 
+08:34 从同一清单的未核验中段取 500 份原视频，用两个工作线程并行检查。启动前的 CPU 采样空闲率为 42%–43%。中段任务状态写在 `evaluation-video-middle-range-20261129-2dDvtT/status.json`，主进程按原件 SHA256 复用已完成回执。
+
 06:57 完成当时已报告的 6 份异常原件的严格复验。原件摘要均与任务清单一致，FFmpeg 严格解码复现全部报错。涉及的 711 个源标注帧进入源视频异常复核。逐原件定位清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/strict-error-replay-20261129-065641-zSxT4azY/replays.jsonl`。
 
 ### 2026-11-29 已解码视频的逐框复核证据
@@ -389,6 +391,14 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 `recovered-frame-review-requests.jsonl.gz` 按资源和帧号列出已校验的 JPEG、原始框和原鉴定项，实际 JPEG 位于回执记录的 `image0` 源目录。`review-examples.json` 保留一张已有框坐标证据的照片和一帧已核验的视频。核对标注端输出时，用 `resourceId`、最终鉴定 `id`、源框下标及视频帧号定位，确认框的参考尺寸、方向及每个框对应的性别和年龄。全部索引、样例和回执已按摘要同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-082056/`，逐框验收后使用同一版标注摘要填入冻结审批清单。
 
+### 2026-11-29 损坏点后的标注帧核验
+
+对 3 份中途解码失败的原片读取实际 H.264 码流。容器把 2,014 个视频包全标为关键帧，实际可作为 IDR 起点的包为 17 个。从这些起点严格重放，要求返回的帧序、绝对 PTS、尺寸和画面校验值与全片画面顺序逐帧一致。可变帧率控制原片的 IDR 时间精确到亚微秒，向上取整到微秒后实测连续 10 帧与完整回放一致。
+
+08:45 从上述 3 份原件实际导出 1,014 张坏帧之后的 JPEG，逐张对上原帧号、源标注版本和源框。其中 854 帧为独立评估候选。JPEG 及索引位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/post-error-frame-verification-20261129-5co4W9/strict-later-frame-export-Y91Orw/`，索引和回执已同步并验收到 `image2:/mnt/data2/pbiomon-training-v1/preflight/later-video-frame-review-input-20261129-084546/`。正在核验的 136 份异常原视频及逐片回执位于 JPEG 目录的上级路径。
+
+正式导出入口用同一异常原件的帧号 0 和 640 进行隔离验证，前段和后段 JPEG 摘要均与对应复核图一致。两台机器各通过 18 项测试，完整隔离导出的冻结回执校验了前段 5 份证据和后段 4 份证据。回执分别在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/segment-video-freeze-20261129-fdFmD7/combined-replay-receipt.json` 和 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/segment-video-freeze-20261129-1s9oQW/cli-replay-receipt.json`。
+
 ### 2026-11-29 同画面照片的划分和标签检查
 
 将已完成的照片像素核验接入正式冻结入口。按原件 SHA256 识别同一份文件，并用核验回执关联不同编码但显示像素完全相同的照片。同画面关系与已确认的同拍摄事件关系合并检查划分。已知与历史训练原图相同的关系组进入独立评估时，即使该历史来源本次未被选入，也会被拦截。同画面的审核标签一致时保留一份，标签冲突时进入复核。
@@ -426,6 +436,8 @@ python3 tools/pbiomon_classes.py extend \
 已核准使用当前帧结束时间的资源，填 `video_time_basis: frame_end` 和 `video_time_basis_evidence`。导出器以首个显示帧的起点为零，用该帧的解码时间加原帧时长核对 `ts_ms`，按原 `frame_id` 提取画面。冻结清单记录时间基准及依据。
 
 已逐框验收的异常原视频可以显式传 `--verified-video-prefix "$coded_frame_review_dir"`，其中目录是带 `coded-frame-review-index.jsonl.gz` 的已验收前缀 JPEG 导出目录。原视频、获批帧对应的 JPEG、目录回执及其上级目录的前缀证据须在导出机可读。导出器校验原件摘要、标注版本、帧号、已确认时基、画面尺寸和 JPEG 摘要，将逐帧来源及画面校验值写入清单，将 5 份证据写入冻结回执。原件默认走全片严格解码。
+
+已核验的损坏点后段可传 `--verified-video-segments "$later_frame_review_dir"`。目录包含 `receipt.json`、`later-frame-review-index.jsonl.gz`、`source-scan-selection.json`、`source-segment-results.jsonl.gz` 和获批帧的 JPEG。该选项可和 `--verified-video-prefix` 同时使用。导出器按同一版原标注和已核准 `frame_id` 取图，将 IDR 起点、逐片核验回执和 JPEG 摘要写入清单。
 
 框坐标可提供显示像素 `xyxy`，或明确审核通过的 `coordinate_space`。照片的 `raw_65536` 和 `raw_pixels` 分别指定旧标尺和原图像素，程序依据实际照片 EXIF 同步旋转框与图。`display_pixels` 适用于已核对在显示图或解码帧上的像素坐标。导出清单记录计算结果。独立补标的框或属性将对应下标填为 `null` 并附依据。
 
