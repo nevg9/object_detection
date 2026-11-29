@@ -339,6 +339,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 08:34 从同一清单的未核验中段取 500 份原视频，用两个工作线程并行检查。启动前的 CPU 采样空闲率为 42%–43%。中段任务状态写在 `evaluation-video-middle-range-20261129-2dDvtT/status.json`，主进程按原件 SHA256 复用已完成回执。
 
+09:11 全量 9,110 份有标注帧的不同原视频均生成核验回执。8,906 份通过解码，204 份记录解码异常。按归档资源计，9,021 个资源取得帧时序证据，207 个资源对应异常原片。9,021 个已解码资源中，8,855 个与两个参考时钟均相符，15 个仅与容器起点相符，151 个需复核时基。逐原件回执复算与全量汇总一致，终态文件为全量任务目录下的 `receipt.json`。
+
 06:57 完成当时已报告的 6 份异常原件的严格复验。原件摘要均与任务清单一致，FFmpeg 严格解码复现全部报错。涉及的 711 个源标注帧进入源视频异常复核。逐原件定位清单位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/strict-error-replay-20261129-065641-zSxT4azY/replays.jsonl`。
 
 ### 2026-11-29 已解码视频的逐框复核证据
@@ -391,6 +393,8 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 
 `recovered-frame-review-requests.jsonl.gz` 按资源和帧号列出已校验的 JPEG、原始框和原鉴定项，实际 JPEG 位于回执记录的 `image0` 源目录。`review-examples.json` 保留一张已有框坐标证据的照片和一帧已核验的视频。核对标注端输出时，用 `resourceId`、最终鉴定 `id`、源框下标及视频帧号定位，确认框的参考尺寸、方向及每个框对应的性别和年龄。全部索引、样例和回执已按摘要同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-082056/`，逐框验收后使用同一版标注摘要填入冻结审批清单。
 
+09:12 使用全部 9,110 份原片回执更新复核索引，逐条对齐 1,382,306 条已解码源帧引用，覆盖 6,994 个独立评估候选视频。复核包及原片核验回执已按摘要校验并同步到 `image2:/mnt/data2/pbiomon-training-v1/preflight/annotation-reference-review-input-20261129-091245/`。
+
 ### 2026-11-29 损坏点后的标注帧核验
 
 对 3 份中途解码失败的原片读取实际 H.264 码流。容器把 2,014 个视频包全标为关键帧，实际可作为 IDR 起点的包为 17 个。从这些起点严格重放，要求返回的帧序、绝对 PTS、尺寸和画面校验值与全片画面顺序逐帧一致。可变帧率控制原片的 IDR 时间精确到亚微秒，向上取整到微秒后实测连续 10 帧与完整回放一致。
@@ -398,6 +402,12 @@ image3 的调用与 image1 相同，使用项目目录的 `site/ultralytics-8.4.
 08:45 从上述 3 份原件实际导出 1,014 张坏帧之后的 JPEG，逐张对上原帧号、源标注版本和源框。其中 854 帧为独立评估候选。JPEG 及索引位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/post-error-frame-verification-20261129-5co4W9/strict-later-frame-export-Y91Orw/`，索引和回执已同步并验收到 `image2:/mnt/data2/pbiomon-training-v1/preflight/later-video-frame-review-input-20261129-084546/`。正在核验的 136 份异常原视频及逐片回执位于 JPEG 目录的上级路径。
 
 正式导出入口用同一异常原件的帧号 0 和 640 进行隔离验证，前段和后段 JPEG 摘要均与对应复核图一致。两台机器各通过 18 项测试，完整隔离导出的冻结回执校验了前段 5 份证据和后段 4 份证据。回执分别在 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/segment-video-freeze-20261129-fdFmD7/combined-replay-receipt.json` 和 `image2:/mnt/data2/pbiomon-training-v1/preflight/work/segment-video-freeze-20261129-1s9oQW/cli-replay-receipt.json`。
+
+08:58 在 136 份异常原件的后段核验目录中启动批量 JPEG 导出。导出器逐片核对源框、不可变标注摘要、实际解码及 JPEG 摘要，再原子提交单片回执。09:02 已用正式导出器复验首批 5 份原件和 1,528 条帧引用，包括复用的 1,014 张和新生成的 514 张。批量进度及首批回执位于 `image0:/mnt/data2/pbiomon-training-v1/preflight/work/full-video-frame-clock-20261129-061719-SW0GD1OH/post-error-frame-verification-20261129-5co4W9/bulk-later-frame-export-20261129-QhEhfj/`。
+
+收尾复验进程随全量 9,110 份视频回执结束触发。它逐份核对全量结果后复用 104 份既有前段回执，对最新异常补做前段复验，并对 136 份清单之外的异常原件补查后段。状态和各自的回执位于全量任务目录下的 `final-error-recovery-20261129-gPTFgf/`。
+
+09:15 对 204 份异常原片的严格前段复验完成。142 份有可读、时序相符的前段，合计 6,461 条源帧引用。前段 JPEG 导出已启动，逐张复用之前的 4,512 张图片。第一批 136 份原片的后段核验同日完成，114 份含可严格解码的后段，确认 19,282 个不同帧及 19,378 条资源帧引用。另 68 份异常的后段核验及导出已开始。两批 JPEG 导出在 09:17 合计落盘 5,378 张，最终合并程序在 `combined-later-frame-export-20261129-TpcQ9d/`，等两批回执验证完成后按原件和帧号合并索引。
 
 ### 2026-11-29 同画面照片的划分和标签检查
 
