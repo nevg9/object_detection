@@ -94,7 +94,7 @@ class ReviewRequestTests(unittest.TestCase):
                 {"species_id": "s1", "box_index": 2, "source_ts_ms": 41},
             ]}])
             self.assertEqual(video_request["unlocated_source_boxes"], [{"species_id": "s1", "box_index": 1}])
-            self.assertIn("conflicting_video_box_timestamps", video_request["pending"])
+            self.assertNotIn("conflicting_video_box_timestamps", video_request["pending"])
             self.assertIn("box_to_attribute_link_review", video_request["pending"])
 
             inventory = Path(temporary) / "inventory"

@@ -137,14 +137,6 @@ def source_frame_index(kind, annotations, pending):
             frames.setdefault(frame_id, []).append(ref)
     if unlocated:
         pending.add("unlocated_video_boxes")
-    if kind == "VIDEO":
-        for refs in frames.values():
-            times = [ref["source_ts_ms"] for ref in refs]
-            valid = {time for time in times if type(time) is int and time >= 0}
-            if any(type(time) is not int or time < 0 for time in times):
-                pending.add("unresolved_video_box_timestamps")
-            if len(valid) > 1:
-                pending.add("conflicting_video_box_timestamps")
     return [{"frame_id": index, "source_box_refs": frames[index]} for index in sorted(frames)], unlocated
 
 

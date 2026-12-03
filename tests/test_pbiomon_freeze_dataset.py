@@ -264,6 +264,18 @@ class NewAnnotationRulesTests(unittest.TestCase):
         _, resolved = reviewed_boxes(frame, annotations, classes, registry)
         self.assertIsNone(resolved["boxes"][0]["attribute_index"])
 
+    def test_video_box_membership_uses_frame_id_without_source_time(self):
+        frame, annotations, classes, registry = self.accepted_frame()
+        del frame["ts_ms"]
+        frame["frame_id"] = 30
+        for box, estimate in zip(annotations["s"]["finalIdentification"]["boxes"], (1000, 1001)):
+            box.update(frameId=30, tsMs=estimate)
+        labels, _ = reviewed_boxes(frame, annotations, classes, registry)
+        self.assertEqual([label[0] for label in labels], [1, 0])
+        frame["frame_id"] = 31
+        with self.assertRaisesRegex(ValueError, "off-frame source box"):
+            reviewed_boxes(frame, annotations, classes, registry)
+
 
 class VideoTimingTests(unittest.TestCase):
     def media_commands(self, container_start="0.000000", *, frame_durations=False):
@@ -286,16 +298,18 @@ class VideoTimingTests(unittest.TestCase):
 
         return mock.patch("pbiomon_freeze_dataset.subprocess.run", side_effect=run)
 
-    def test_explicit_container_timeline_validates_the_same_frame_indices(self):
-        frames = [{"frame_id": 1, "ts_ms": 90}, {"frame_id": 0, "ts_ms": 41}]
+    def test_decoder_time_origin_does_not_change_selected_frame_ids(self):
+        frames = [{"frame_id": 1, "ts_ms": 33}, {"frame_id": 0}]
         source = Path("test.mp4")
         with tempfile.TemporaryDirectory() as directory, self.media_commands():
-            work = Path(directory)
-            with self.assertRaisesRegex(ValueError, "timestamp disagrees"):
-                video_frames(source, frames, work)
-            images, offsets = video_frames(source, frames, work, time_basis="container_start")
-            self.assertEqual(offsets, {0: "41.000000", 1: "90.494000"})
-            self.assertEqual(list(images), [0, 1])
+            for basis, expected in (("first_decoded_frame", {0: "0.000000", 1: "49.494000"}),
+                                    ("container_start", {0: "41.000000", 1: "90.494000"})):
+                work = Path(directory) / basis
+                work.mkdir()
+                images, offsets = video_frames(source, frames, work, time_basis=basis)
+                self.assertEqual(offsets, expected)
+                self.assertEqual(list(images), [0, 1])
+                self.assertEqual((work / "frames.filter").read_text(), r"select=eq(n\,0)+eq(n\,1)")
 
     def test_default_timeline_is_relative_to_the_first_decoded_frame(self):
         frames = [{"frame_id": 0, "ts_ms": 0}, {"frame_id": 1, "ts_ms": 49}]
@@ -303,12 +317,12 @@ class VideoTimingTests(unittest.TestCase):
             _, offsets = video_frames(Path("test.mp4"), frames, Path(directory))
         self.assertEqual(offsets, {0: "0.000000", 1: "49.494000"})
 
-    def test_explicit_container_timeline_requires_its_start_time(self):
-        frames = [{"frame_id": 0, "ts_ms": 41}]
-        with tempfile.TemporaryDirectory() as directory, self.media_commands(None) as commands:
-            with self.assertRaisesRegex(ValueError, "Missing container_start timestamp"):
-                video_frames(Path("test.mp4"), frames, Path(directory), time_basis="container_start")
-        self.assertEqual(commands.call_count, 1)
+    def test_missing_container_start_only_leaves_decoder_metadata_empty(self):
+        frames = [{"frame_id": 0}, {"frame_id": 1}]
+        with tempfile.TemporaryDirectory() as directory, self.media_commands(None):
+            images, times = video_frames(Path("test.mp4"), frames, Path(directory), time_basis="container_start")
+            self.assertEqual(list(images), [0, 1])
+            self.assertEqual(times, {0: None, 1: None})
 
     def test_frame_end_timeline_extracts_the_labeled_indices_including_the_last_frame(self):
         frames = [{"frame_id": 0, "ts_ms": 49}, {"frame_id": 1, "ts_ms": 116}]
@@ -319,11 +333,18 @@ class VideoTimingTests(unittest.TestCase):
             self.assertEqual(list(images), [0, 1])
             self.assertEqual((work / "frames.filter").read_text(), r"select=eq(n\,0)+eq(n\,1)")
 
-    def test_frame_end_timeline_requires_a_duration(self):
-        frames = [{"frame_id": 1, "ts_ms": 116}]
+    def test_missing_frame_duration_does_not_block_extraction(self):
+        frames = [{"frame_id": 0}, {"frame_id": 1, "ts_ms": 33}]
+        with tempfile.TemporaryDirectory() as directory, self.media_commands():
+            images, times = video_frames(Path("test.mp4"), frames, Path(directory), time_basis="frame_end")
+            self.assertEqual(list(images), [0, 1])
+            self.assertEqual(times, {0: None, 1: None})
+
+    def test_missing_frame_id_still_fails_even_with_a_timestamp(self):
+        frames = [{"frame_id": 2, "ts_ms": 49}]
         with tempfile.TemporaryDirectory() as directory, self.media_commands() as commands:
-            with self.assertRaisesRegex(ValueError, "Missing valid duration for frame-end timestamp"):
-                video_frames(Path("test.mp4"), frames, Path(directory), time_basis="frame_end")
+            with self.assertRaisesRegex(ValueError, "outside the decoded video"):
+                video_frames(Path("test.mp4"), frames, Path(directory))
         self.assertEqual(commands.call_count, 1)
 
     def test_verified_offsets_select_frames_without_another_probe(self):
@@ -349,7 +370,7 @@ class VideoTimingTests(unittest.TestCase):
                 with gzip.open(manifest, "wt") as stream:
                     stream.write(json.dumps({
                         "approval_header": base, "resource_key": resource_key("VIDEO", "sample"),
-                        "compatible_time_bases": [basis], "basis": basis, "status": "frame_end_replay_verified",
+                        "compatible_time_bases": [], "basis": basis, "status": "frame_end_replay_verified",
                         "frames": [audited],
                     }) + "\n")
                 receipt = root / "receipt.json"
@@ -360,11 +381,11 @@ class VideoTimingTests(unittest.TestCase):
                 self.assertEqual(proofs, {("sample", "a"*64, "b"*64, basis): (checksum(receipt), {0: "41"})})
                 for change in ({"bundle_sha256": "c"*64}, {"media_sha256": "c"*64},
                                {"frames": [{"frame_id": 1, "ts_ms": 41}]}):
-                    _, proofs = verified_video_timing([root], [{**review, **change}])
-                    self.assertEqual(proofs, {})
-                review["frames"][0]["ts_ms"] = 42
-                with self.assertRaisesRegex(ValueError, "disagrees with the approval"):
-                    verified_video_timing([root], [review])
+                    _, mismatched = verified_video_timing([root], [{**review, **change}])
+                    self.assertEqual(mismatched, {})
+                for frame in ({"frame_id": 0, "ts_ms": 99}, {"frame_id": 0}):
+                    _, updated = verified_video_timing([root], [{**review, "frames": [frame]}])
+                    self.assertEqual(updated, proofs)
 
 
 class VerifiedVideoPrefixTests(unittest.TestCase):
@@ -389,10 +410,10 @@ class VerifiedVideoPrefixTests(unittest.TestCase):
             "status": "strict_clean_prefix_has_timing_candidates", "media_sha256": self.media,
             "verified_clean_prefix_frames": 3, "resource_evidence": [{
                 "resource_key": self.key, "resource_id": "clip", "bundle_sha256": self.bundle,
-                "common_time_bases_in_prefix": ["container_start"], "frames": [{
-                    "frame_id": 2, "source_timestamps_ms": [85], "relative_container_us": 85300,
+                "common_time_bases_in_prefix": [], "frames": [{
+                    "frame_id": 2, "source_timestamps_ms": [67], "relative_container_us": 85300,
                     "coded_width": 64, "coded_height": 48, "ffmpeg_picture_checksum": "C7AC9AF9",
-                    "compatible_time_bases": ["container_start"],
+                    "compatible_time_bases": [],
                 }],
             }],
         })
@@ -437,12 +458,15 @@ class VerifiedVideoPrefixTests(unittest.TestCase):
         self.assertEqual(checksum(images[2]), self.jpeg_digest)
         self.assertEqual(times, {2: "85.3"})
         self.assertEqual(provenance[2]["verified_prefix_picture_checksum"], "C7AC9AF9")
+        images, times, _ = copy_verified_video_frames(
+            prefix, [{**self.frame, "ts_ms": 66}], self.work, self.key, self.bundle, "first_decoded_frame",
+        )
+        self.assertEqual(checksum(images[2]), self.jpeg_digest)
+        self.assertEqual(times, {2: None})
         cases = (
             (self.frame, "c" * 64, "container_start", "annotation revision"),
             ({**self.frame, "frame_id": 3}, self.bundle, "container_start", "outside the verified frames"),
-            ({**self.frame, "ts_ms": 86}, self.bundle, "container_start", "timestamp disagrees"),
             ({**self.frame, "display_size": [48, 64]}, self.bundle, "container_start", "dimensions disagree"),
-            (self.frame, self.bundle, "first_decoded_frame", "timestamp disagrees"),
         )
         for frame, bundle, basis, error in cases:
             with self.subTest(frame=frame, bundle=bundle, basis=basis), self.assertRaisesRegex(ValueError, error):
@@ -471,7 +495,7 @@ class VerifiedVideoSegmentTests(unittest.TestCase):
             "frame_id": number, "source_timestamps_ms": [timestamp], "relative_container_us": 333333,
             "packet_pts": [1, 3], "coded_width": 64, "coded_height": 48,
             "ffmpeg_picture_checksum": "A17FEFA3", "verified_idr_anchor_frame_id": anchor,
-            "compatible_time_bases": ["container_start"],
+            "compatible_time_bases": [],
         }
         resource = {"resource_id": "clip", "resource_key": key, "bundle_sha256": bundle}
         approval = {"type": "VIDEO", "resource_id": "clip", "media_sha256": media, "bundle_sha256": bundle}
@@ -491,7 +515,7 @@ class VerifiedVideoSegmentTests(unittest.TestCase):
                         "until_frame": number, "strict_exit": strict_exit, "returned_frames": 3,
                         "source_picture_checksums_match": True, "verified": True,
                     }]}],
-                    "verified_source_resources": [{**resource, "common_time_bases": ["container_start"], "frames": [source_frame]}],
+                    "verified_source_resources": [{**resource, "common_time_bases": [], "frames": [source_frame]}],
                 }
                 raw = (json.dumps(source) + "\n").encode()
                 source_digest = hashlib.sha256(raw).hexdigest()
@@ -516,7 +540,7 @@ class VerifiedVideoSegmentTests(unittest.TestCase):
                         verified_segment_index(inputs)
                     continue
                 references = verified_segment_index(inputs)[media]
-                frame = {"frame_id": number, "ts_ms": timestamp, "display_size": [64, 48]}
+                frame = {"frame_id": number, "ts_ms": timestamp + 100, "display_size": [64, 48]}
                 images, times, provenance = copy_verified_video_frames(references, [frame], root, key, bundle, "container_start")
                 self.assertEqual(checksum(images[number]), checksum(jpeg))
                 self.assertEqual(times, {number: "333.333"})

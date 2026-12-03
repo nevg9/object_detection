@@ -158,7 +158,7 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
     w, h = frame["display_size"]
     if type(w) is not int or type(h) is not int or min(w, h) < 10:
         raise ValueError("Invalid reviewed display dimensions")
-    frame_id, timestamp = frame["frame_id"], frame["ts_ms"]
+    frame_id = frame["frame_id"]
     expected = {
         (species, number)
         for species, row in annotations.items()
@@ -180,8 +180,6 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
             if identity not in expected or identity in seen:
                 raise ValueError(f"Repeated or off-frame source box: {identity}")
             source_box = original["boxes"][number]
-            if frame_id is not None and source_box["tsMs"] != timestamp:
-                raise ValueError(f"Source box timestamp conflict: {identity}")
             seen.add(identity)
         evidence(box["coordinate_evidence"])
         gender, age = box["gender"], box["age"]
@@ -226,7 +224,16 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
     return labels, {**frame, "boxes": resolved_boxes}
 
 
+def decoded_time(value):
+    try:
+        time = Decimal(value)
+    except (InvalidOperation, TypeError):
+        return None
+    return time if time.is_finite() else None
+
+
 def probe_video_offsets(source, frames, time_basis):
+    """Read optional decoder times for the requested display frame IDs."""
     entries = "frame=best_effort_timestamp_time"
     if time_basis == "container_start":
         entries += ":format=start_time"
@@ -246,33 +253,28 @@ def probe_video_offsets(source, frames, time_basis):
         raise ValueError(f"No decoded video frames: {source.name}")
     timestamp = (timing.get("format", {}).get("start_time") if time_basis == "container_start"
                  else times[0].get("best_effort_timestamp_time"))
-    try:
-        start = Decimal(timestamp if timestamp is not None else "NaN")
-    except InvalidOperation as error:
-        raise ValueError(f"Invalid {time_basis} timestamp: {source.name}") from error
-    if not start.is_finite():
-        raise ValueError(f"Missing {time_basis} timestamp: {source.name}")
+    start = decoded_time(timestamp)
     offsets = {}
     for frame in frames:
         n = index(frame["frame_id"])
         if n >= len(times):
             raise ValueError(f"Reviewed frame is outside the decoded video: {n}")
         decoded = times[n]
-        actual = (Decimal(decoded["best_effort_timestamp_time"]) - start) * 1000
+        pts = decoded_time(decoded.get("best_effort_timestamp_time"))
+        if pts is None or start is None:
+            offsets[n] = None
+            continue
+        offset = pts - start
         if time_basis == "frame_end":
             duration = decoded.get("duration_time")
             if duration in (None, "N/A"):
                 duration = decoded.get("pkt_duration_time")
-            try:
-                interval = Decimal(duration if duration is not None else "NaN")
-            except InvalidOperation as error:
-                raise ValueError(f"Invalid duration for frame-end timestamp at frame {n}") from error
-            if not interval.is_finite() or interval <= 0:
-                raise ValueError(f"Missing valid duration for frame-end timestamp at frame {n}")
-            actual += interval * 1000
-        if abs(actual - index(frame["ts_ms"])) > 1:
-            raise ValueError(f"Decoded video timestamp disagrees at frame {n}")
-        offsets[n] = str(actual)
+            interval = decoded_time(duration)
+            if interval is None or interval <= 0:
+                offsets[n] = None
+                continue
+            offset += interval
+        offsets[n] = str(offset * 1000)
     return offsets
 
 
@@ -294,11 +296,11 @@ def video_frames(source, frames, work, *, time_basis="first_decoded_frame", veri
 
 
 def verified_video_timing(roots, plans):
-    """Read prior time checks for the exact media, annotation and frames in use."""
+    """Reuse measured decoder times by media, annotation and display frame ID."""
     requested = {
         (plan["resource_id"], plan["media_sha256"], plan["bundle_sha256"],
          plan.get("video_time_basis", "first_decoded_frame")):
-        {index(frame["frame_id"]): index(frame["ts_ms"]) for frame in plan["frames"]}
+        {index(frame["frame_id"]) for frame in plan["frames"]}
         for plan in plans if plan["type"] == "VIDEO"
     }
     files, verified = {}, {}
@@ -317,16 +319,11 @@ def verified_video_timing(roots, plans):
         files[f"video_timing_receipt_{number}"] = (receipt_path, receipt_sha)
         files[f"video_timing_index_{number}"] = (manifest, manifest_sha)
         frame_end = receipt["status"] == "actual_frame_end_clock_replays_completed"
+        bases = ("frame_end",) if frame_end else tuple(VIDEO_CLOCK_FIELDS)
         for row in records(manifest):
             header = row["approval_header"]
             resource_id = header["resource_id"]
             identity = resource_id, header["media_sha256"], header["bundle_sha256"]
-            if frame_end:
-                if row.get("basis") != "frame_end" or row.get("status") != "frame_end_replay_verified":
-                    continue
-                bases = ("frame_end",)
-            else:
-                bases = tuple(basis for basis in row["compatible_time_bases"] if basis in VIDEO_CLOCK_FIELDS)
             for basis in bases:
                 key = (*identity, basis)
                 targets = requested.get(key)
@@ -341,16 +338,11 @@ def verified_video_timing(roots, plans):
                     frame_id = index(frame[0])
                     if frame_id not in targets:
                         continue
-                    expected = targets[frame_id]
-                    if frame_end:
-                        original_times, actual_us = [frame[1]], frame[4]
-                    else:
-                        original_times, actual_us = frame[1], frame[2 if basis == "first_decoded_frame" else 3]
-                    if (frame_id in offsets or type(actual_us) is not int or original_times != [expected]
-                            or abs(actual_us-expected*1000) > 1000):
-                        raise ValueError(f"Verified timing disagrees with the approval: {resource_id} frame {frame_id}")
-                    offsets[frame_id] = str(Decimal(actual_us)/1000)
-                if offsets.keys() == targets.keys():
+                    if frame_id in offsets:
+                        raise ValueError(f"Repeated frame in verified timing: {resource_id} frame {frame_id}")
+                    actual_us = frame[4] if frame_end else frame[2 if basis == "first_decoded_frame" else 3]
+                    offsets[frame_id] = str(Decimal(actual_us)/1000) if type(actual_us) is int else None
+                if offsets.keys() == targets:
                     if key in verified:
                         raise ValueError(f"Repeated verified timing for video {resource_id}")
                     verified[key] = (receipt_sha, offsets)
@@ -397,31 +389,24 @@ def verified_prefix_index(inputs):
 
     timing_rows = {}
     for row in records(timing, compressed=True):
-        if row["status"] != "strict_clean_prefix_has_timing_candidates":
+        limit = index(row["verified_clean_prefix_frames"])
+        if not limit:
             continue
         sha = media_key(row["media_sha256"])
-        limit = index(row["verified_clean_prefix_frames"])
         for resource in row["resource_evidence"]:
-            bases = resource["common_time_bases_in_prefix"]
-            if not bases:
-                continue
             key = media_key(resource["resource_key"])
             bundle = media_key(resource["bundle_sha256"])
-            if key != resource_key("VIDEO", resource["resource_id"]) or any(basis not in VIDEO_CLOCK_FIELDS for basis in bases):
-                raise ValueError("Invalid verified prefix resource identity or time basis")
+            if key != resource_key("VIDEO", resource["resource_id"]):
+                raise ValueError("Invalid verified prefix resource identity")
             for frame in resource["frames"]:
                 n = index(frame["frame_id"])
                 identity = (sha, key, bundle, n)
-                offsets = {basis: frame[VIDEO_CLOCK_FIELDS[basis]] for basis in bases}
-                if (
-                    n >= limit or identity in timing_rows or any(type(value) is not int for value in offsets.values())
-                    or not set(bases).issubset(frame["compatible_time_bases"])
-                ):
-                    raise ValueError("Invalid frame in verified prefix timing evidence")
+                if n >= limit or identity in timing_rows:
+                    raise ValueError("Invalid frame in verified prefix evidence")
                 timing_rows[identity] = {
                     "size": [frame["coded_width"], frame["coded_height"]],
                     "picture_checksum": frame["ffmpeg_picture_checksum"],
-                    "source_times_ms": frame["source_timestamps_ms"], "offsets": offsets,
+                    "offsets": {basis: frame.get(field) for basis, field in VIDEO_CLOCK_FIELDS.items()},
                 }
 
     results = defaultdict(dict)
@@ -443,8 +428,6 @@ def verified_prefix_index(inputs):
             if (
                 item is None or (key, bundle, n) in results[sha]
                 or key != resource_key("VIDEO", ref["resource_id"])
-                or ref["raw_source_times_ms"] != item["source_times_ms"]
-                or set(ref["time_basis_candidates"]) != set(item["offsets"])
                 or row["coded_size"] != item["size"] or row["source_picture_checksum"] != item["picture_checksum"]
             ):
                 raise ValueError(f"Verified prefix frame differs from its source evidence: {sha} frame {n}")
@@ -513,28 +496,22 @@ def verified_segment_index(inputs):
 
             for resource in row["verified_source_resources"]:
                 key, bundle = media_key(resource["resource_key"]), media_key(resource["bundle_sha256"])
-                bases = resource["common_time_bases"]
-                if (
-                    key != resource_key("VIDEO", resource["resource_id"]) or not bases
-                    or any(basis not in VIDEO_CLOCK_FIELDS for basis in bases)
-                ):
-                    raise ValueError("Invalid verified segment resource identity or time basis")
+                if key != resource_key("VIDEO", resource["resource_id"]):
+                    raise ValueError("Invalid verified segment resource identity")
                 for frame in resource["frames"]:
                     n = index(frame["frame_id"])
                     segment = segments.get(frame["verified_idr_anchor_frame_id"])
                     identity = (sha, key, bundle, n)
-                    offsets = {basis: frame[VIDEO_CLOCK_FIELDS[basis]] for basis in bases}
                     if (
                         segment is None or not segment["anchor_frame_id"] <= n <= segment["last_verified_frame_id"]
                         or n not in segment["requested_frames"] or identity in timing_rows
-                        or any(type(value) is not int for value in offsets.values())
-                        or not set(bases).issubset(frame["compatible_time_bases"])
                     ):
                         raise ValueError(f"Frame is outside the verified IDR replay: {sha} frame {n}")
                     timing_rows[identity] = {
                         "size": [frame["coded_width"], frame["coded_height"]],
                         "picture_checksum": frame["ffmpeg_picture_checksum"], "packet_pts": frame["packet_pts"],
-                        "source_times_ms": frame["source_timestamps_ms"], "offsets": offsets, "segment": segment,
+                        "offsets": {basis: frame.get(field) for basis, field in VIDEO_CLOCK_FIELDS.items()},
+                        "segment": segment,
                     }
     if source_results != expected_results or len(source_results) != export["source_originals"]:
         raise ValueError("Missing or unexpected verified segment source receipts")
@@ -555,8 +532,6 @@ def verified_segment_index(inputs):
             if (
                 item is None or (key, bundle, n) in results[sha] or header["type"] != "VIDEO"
                 or header["media_sha256"] != sha or key != resource_key("VIDEO", header["resource_id"])
-                or ref["source_timestamps_ms"] != item["source_times_ms"]
-                or set(ref["compatible_time_bases"]) != set(item["offsets"])
                 or row["decoded_coded_size"] != item["size"] or row["source_picture_checksum"] != item["picture_checksum"]
                 or row["packet_pts"] != item["packet_pts"] or row["verified_seek_segment"] != item["segment"]
             ):
@@ -576,10 +551,7 @@ def copy_verified_video_frames(references, frames, work, key, bundle, time_basis
         source = references.get((key, bundle, n))
         if source is None:
             raise ValueError(f"Reviewed frame is outside the verified frames or annotation revision: {key} frame {n}")
-        timestamp = index(frame["ts_ms"])
         actual = source["offsets"].get(time_basis)
-        if actual is None or source["source_times_ms"] != [timestamp] or abs(actual - timestamp * 1000) > 1000:
-            raise ValueError(f"Verified video timestamp disagrees at frame {n}")
         if source["size"] != list(frame["display_size"]):
             raise ValueError(f"Verified video dimensions disagree at frame {n}")
         target = work / f"verified-{n:08d}.jpg"
@@ -590,7 +562,7 @@ def copy_verified_video_frames(references, frames, work, key, bundle, time_basis
                 raise ValueError(f"Verified video JPEG has unexpected display geometry at frame {n}")
             image.load()
         images[n] = target
-        times[n] = str(Decimal(actual) / 1000)
+        times[n] = str(Decimal(actual) / 1000) if type(actual) is int else None
         if "segment" in source:
             provenance[n] = {
                 "video_frame_source": "verified_segment_jpeg",
@@ -694,8 +666,8 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
             frame_provenance = {}
             if kind == "VIDEO":
                 time_basis = review.get("video_time_basis", "first_decoded_frame")
-                if time_basis in ("container_start", "frame_end"):
-                    video_timing["video_time_basis_evidence"] = evidence(review.get("video_time_basis_evidence"))
+                if "video_time_basis_evidence" in review:
+                    video_timing["video_time_basis_evidence"] = review["video_time_basis_evidence"]
                 video_timing["video_time_basis"] = time_basis
                 sha = review["media_sha256"]
                 prefix, segments = video_prefix.get(sha, {}), video_segments.get(sha, {})
