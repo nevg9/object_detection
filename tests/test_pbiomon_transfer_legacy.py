@@ -4,6 +4,7 @@ from errno import EADDRNOTAVAIL, ETIMEDOUT
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,7 +12,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from pbiomon_stage_legacy import image_path, pack, receive
+from pbiomon_stage_legacy import image_path, link_cached_image, load_verified_cache, pack, receive, verify_cached_images
+from pbiomon_train import checksum
 import pbiomon_transfer_legacy as transfer
 
 
@@ -82,3 +84,36 @@ class PreferredLinkRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "2 selected photos missing"):
                 receive(entries, root / "cache", stream)
             self.assertEqual(image_path(root / "cache", first).read_bytes(), (source / entries[first]).read_bytes())
+
+    def test_verified_inode_skips_rehash_but_changed_bytes_are_rechecked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, entries = self.make_inputs(root)
+            cache = root / "cache"
+            stream = io.BytesIO()
+            pack(entries, source, stream)
+            stream.seek(0)
+            receive(entries, cache, stream)
+            output = root / "verified"
+            verify_cached_images(entries, cache, output, "partition-receipt-sha", 2)
+            receipt, manifest = output / "receipt.json", output / "verified-legacy-media.jsonl.gz"
+            verified = load_verified_cache(cache, receipt, manifest, "partition-receipt-sha", checksum(manifest))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                load_verified_cache(cache, receipt, manifest, "different-partition-receipt-sha", checksum(manifest))
+
+            unchanged, changed = list(entries)[:2]
+            unchanged_path = image_path(cache, unchanged)
+            with mock.patch("pbiomon_stage_legacy.checksum", side_effect=AssertionError("Unexpected image read")):
+                self.assertEqual(link_cached_image(unchanged_path, root / "frozen.jpg", unchanged, verified), unchanged)
+            self.assertEqual(unchanged_path.stat().st_ino, (root / "frozen.jpg").stat().st_ino)
+
+            changed_path = image_path(cache, changed)
+            original = changed_path.stat()
+            new_bytes = b"x" * original.st_size
+            changed_path.chmod(0o600)
+            changed_path.write_bytes(new_bytes)
+            os.utime(changed_path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            changed_path.chmod(0o400)
+            actual = link_cached_image(changed_path, root / "changed.jpg", changed, verified)
+            self.assertEqual(actual, hashlib.sha256(new_bytes).hexdigest())
+            self.assertNotEqual(actual, changed)

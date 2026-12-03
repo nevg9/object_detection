@@ -489,6 +489,8 @@ python3 tools/pbiomon_classes.py extend \
 
 跨机落盘时，旧库发送端用 `pbiomon_stage_legacy.py pack` 按分组回执打包，接收端用 `receive` 将流写入 `--cache`。续传时在接收端用 `missing` 取缺失摘要列表，发送端和接收端都用同一份列表作为 `--wanted`。训练机的缓存和版本目录放在同一文件系统。冻结时传 `--legacy-media-cache "$legacy_media_cache"`，导出工具校验缓存内容后引用同一份旧图。
 
+可在等待新库归档时先在训练机执行 `pbiomon_stage_legacy.py verify --legacy-partitions "$legacy_partitions" --cache "$legacy_media_cache" --out "$verified_legacy_cache"`。正式冻结加 `--verified-legacy-cache "$verified_legacy_cache"`，校验分组和缓存回执后复用同一 inode 的校验结果。文件状态变化时重新读取 SHA256。冻结回执同时记录核验清单和回执的摘要。
+
 固定 640 输入的三组实验可给冻结命令加 `--compact-train-video`，以无损 WebP 保存缩放后短边至少 10 像素的训练视频帧。默认导出为 JPEG。封存清单记录参考 JPEG 摘要、WebP 摘要和落盘尺寸，回执记录 OpenCV 构建、Ultralytics 版本与固定输入尺寸。训练入口核对该配置。框转换与去重使用原画面，验证及测试使用原分辨率。
 
 同一份实验 JSON 记录 `purpose=comparison`、`runs`、带摘要的 `dataset.receipt`、A/B/C 的初始权重路径及摘要、`runtime` 和 `training` 参数。冻结回执记录图片来源、训练／验证／测试样本量，以及 `data.yaml`、`classes.json`、`manifest.jsonl.gz` 和三份划分列表的摘要。正式使用时设置当前可用的 CUDA 设备和已验收的 Ultralytics 路径，A、B、C 分别传对应的 `--strategy`。中断后沿用相同实验文件和组别，加 `--resume`。

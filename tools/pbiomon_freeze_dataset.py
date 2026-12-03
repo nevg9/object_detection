@@ -20,7 +20,7 @@ from PIL import Image, ImageOps
 
 from pbiomon_classes import AGES, GENDERS, identification_items_absent, load_registry, missing_trait, normalize_trait
 from pbiomon_legacy_partitions import emit, records
-from pbiomon_stage_legacy import check_cache, image_path as cached_image, media_key, ready_image
+from pbiomon_stage_legacy import check_cache, image_path as cached_image, link_cached_image, load_verified_cache, media_key
 from pbiomon_sync import digest, resource_key
 from pbiomon_train import (
     TRAIN_IMAGE_SIZE, check_file, checksum, compact_training_video_settings, local_child, write_json,
@@ -953,7 +953,8 @@ def validate_capture_splits(archive_reviews, expected_media, capture_groups, *, 
 
 
 def add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, class_count,
-                link_legacy=False, capture_groups=None, compact_train_video=False, display_groups=None):
+                link_legacy=False, capture_groups=None, compact_train_video=False, display_groups=None,
+                verified_legacy=None):
     capture_groups = capture_groups or {}
     display_groups = display_groups or {}
     for key, split, origin, path, labels, metadata in samples:
@@ -1006,12 +1007,11 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             write_lossless_training_frame(path, image_path, display_size, stored_size)
             metadata = {**metadata, "reference_jpeg_sha256": reference_sha, "stored_image_size": stored_size}
         elif link:
-            if not ready_image(path):
-                raise FileNotFoundError(f"Verified historical image is missing from the media cache: {path}")
-            os.link(path, image_path, follow_symlinks=False)
+            image_sha = link_cached_image(path, image_path, original, verified_legacy)
         else:
             shutil.copyfile(path, image_path)
-        image_sha = checksum(image_path)
+        if not link:
+            image_sha = checksum(image_path)
         if origin == "legacy" and image_sha != metadata["original_sha256"]:
             raise ValueError(f"Historical photo no longer matches its scan: {path}")
         # Resizing can make distinct source frames identical at 640. Keep the original sample identity.
@@ -1060,6 +1060,14 @@ def freeze(args, stage):
         "archive_reviews": args.accepted, "legacy_partitions": legacy_receipt,
         "legacy_regression_reviews": args.legacy_test, "class_registry": args.classes,
     }
+    verified_root = getattr(args, "verified_legacy_cache", None)
+    legacy_evidence = {}
+    if verified_root is not None:
+        legacy_evidence = {
+            "verified_legacy_receipt": verified_root / "receipt.json",
+            "verified_legacy_media": verified_root / "verified-legacy-media.jsonl.gz",
+        }
+        inputs.update(legacy_evidence)
     capture_links = getattr(args, "capture_links", None)
     if capture_links is not None:
         inputs["capture_links"] = capture_links
@@ -1079,6 +1087,12 @@ def freeze(args, stage):
     video_evidence_inputs = {**prefix_inputs, **segment_inputs, **staged_inputs}
     inputs.update(video_evidence_inputs)
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
+    verified_legacy = None
+    if legacy_evidence:
+        verified_legacy = load_verified_cache(
+            args.legacy_media_cache, legacy_evidence["verified_legacy_receipt"], legacy_evidence["verified_legacy_media"],
+            input_hashes["legacy_partitions"], input_hashes["verified_legacy_media"],
+        )
     if photo_identity is not None:
         photo_members, display_groups = photo_identity_groups(identity_receipt, identity_manifest)
     archive_compressed = args.accepted.suffix == ".gz"
@@ -1155,7 +1169,8 @@ def freeze(args, stage):
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
                         link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups,
-                        compact_train_video=getattr(args, "compact_train_video", False), display_groups=display_groups)
+                        compact_train_video=getattr(args, "compact_train_video", False), display_groups=display_groups,
+                        verified_legacy=verified_legacy)
     if not counters["train"]["legacy"] or not lists["test-legacy"]:
         raise ValueError("The approved historic data needs training and regression samples")
     if not (counters["train"]["archive_photo"] + counters["train"]["archive_video"]) or not lists["test-archive"]:
@@ -1194,7 +1209,7 @@ def freeze(args, stage):
             shutil.copyfile(inputs[key], stage / name)
             check_file(stage / name, input_hashes[key])
             artifacts += (name,)
-    for key, path in video_evidence_inputs.items():
+    for key, path in {**video_evidence_inputs, **legacy_evidence}.items():
         name = f"metadata/{key}{''.join(path.suffixes)}"
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, stage / name)
@@ -1239,6 +1254,8 @@ def main():
     legacy = parser.add_mutually_exclusive_group(required=True)
     legacy.add_argument("--legacy-root", type=Path)
     legacy.add_argument("--legacy-media-cache", type=Path)
+    parser.add_argument("--verified-legacy-cache", type=Path,
+                        help="Completed checksum audit for the same managed legacy media cache and partitions")
     args = parser.parse_args()
     args.archive, out = args.archive.resolve(), args.out.resolve()
     source = (args.legacy_root or args.legacy_media_cache).resolve()
@@ -1246,6 +1263,8 @@ def main():
         args.legacy_media_cache = check_cache(source)
     else:
         args.legacy_root = source
+        if args.verified_legacy_cache is not None:
+            parser.error("--verified-legacy-cache requires --legacy-media-cache")
     if out == source or source in out.parents:
         parser.error("Output must be outside the historical dataset or media cache")
     if (out == args.archive or args.archive in out.parents) and args.archive / "exports/yolo" not in out.parents:
