@@ -19,7 +19,7 @@ from pbiomon_classes import extend, load_registry
 from pbiomon_freeze_dataset import (
     VIDEO_TIMING_REPORTS, BoxGeometryError, add_samples, approved_archive, box_pixels, capture_link_groups,
     check_training_box, copy_verified_video_frames, freeze, legacy_samples, photo_identity_groups, reviewed_boxes,
-    validate_capture_splits, verified_prefix_index, verified_prefix_inputs, verified_segment_index,
+    staged_video_index, staged_video_inputs, validate_capture_splits, verified_prefix_index, verified_prefix_inputs, verified_segment_index,
     verified_segment_inputs, verified_video_timing, video_frames,
 )
 from pbiomon_sync import digest, resource_key
@@ -389,6 +389,47 @@ class TrainingBoxPolicyTests(unittest.TestCase):
             self.assertEqual(samples[0][5]["reviewed_frame"]["boxes"][0]["age"], "无法区分")
             rejection = json.loads(excluded.getvalue())
             self.assertEqual((rejection["frame_id"], rejection["reason"]), (1, "box_too_small"))
+
+
+class StagedVideoTests(unittest.TestCase):
+    def test_staged_video_allows_frame_freeze_without_local_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            source=root / "original-not-copied.mp4"
+            bundle={"file":{"path": source.name}}
+            bundle_path=root / "bundle.json"
+            bundle_path.write_text(json.dumps(bundle))
+            media_sha, revision, approvals_sha = "a"*64, digest(bundle), "b"*64
+            key=resource_key("VIDEO", "clip")
+            jpeg=root / "staged.jpg"
+            Image.new("RGB", (640,360)).save(jpeg)
+            manifest=root / "frame-index.jsonl.gz"
+            with gzip.open(manifest, "wt", encoding="utf8") as out:
+                out.write(json.dumps({"resource_id":"clip","media_sha256":media_sha,"bundle_sha256":revision,
+                    "frame_id":7,"display_size":[640,360],"decoded_timestamp_ms":"233.3",
+                    "jpeg_path":jpeg.name,"jpeg_sha256":checksum(jpeg)})+"\n")
+            (root / "receipt.json").write_text(json.dumps({"status":"archive_video_frames_staged",
+                "archive_reviews_sha256":approvals_sha,"frame_count":1,"files":{manifest.name:checksum(manifest)}}))
+            inputs=staged_video_inputs(root)
+            with self.assertRaisesRegex(ValueError,"do not match the current approvals"):
+                staged_video_index(inputs,"c"*64)
+            staged=staged_video_index(inputs,approvals_sha)
+            annotations={"s":{"finalIdentification":{"boxes":[{"frameId":7,"attributeIndex":0}],
+                "attributes":[{"gender":"雌","age":None}]}}}
+            frame={"frame_id":7,"display_size":[640,360],"complete":True,"review_evidence":"reviewed frame",
+                   "boxes":[{"species_id":"s","species":"鹿","box_index":0,"xyxy":[30,30,90,120],
+                             "coordinate_evidence":"verified"}]}
+            review={"type":"VIDEO","resource_id":"clip","media_sha256":media_sha,"bundle_sha256":revision,
+                    "split":"train","group_id":"clip","frames":[frame]}
+            mock_version=(key,Path("raw/annotations/bundle.json"),bundle_path,source,bundle,annotations,{})
+            with (mock.patch("pbiomon_freeze_dataset.version",return_value=mock_version),
+                  mock.patch("pbiomon_freeze_dataset.video_frames",side_effect=AssertionError("source video was decoded"))):
+                samples=list(approved_archive(SimpleNamespace(archive=root),[review],root,[{"species_ids":["s"]}],
+                                              {("鹿","雌性","无法区分"):0},{},staged_video=staged))
+            self.assertEqual(len(samples),1)
+            self.assertEqual(samples[0][5]["video_frame_source"],"archive_staged_verified_jpeg")
+            self.assertEqual(samples[0][5]["decoded_timestamp_ms"],"233.3")
+            self.assertFalse(source.exists())
 
 
 class VideoTimingTests(unittest.TestCase):

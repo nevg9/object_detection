@@ -472,6 +472,8 @@ python3 tools/pbiomon_classes.py extend \
 
 已核验的损坏点后段可传 `--verified-video-segments "$later_frame_review_dir"`。目录包含 `receipt.json`、`later-frame-review-index.jsonl.gz`、`source-scan-selection.json`、`source-segment-results.jsonl.gz` 和获批帧的 JPEG。该选项可和 `--verified-video-prefix` 同时使用。导出器按同一版原标注和已核准 `frame_id` 取图，将 IDR 起点、逐片核验回执和 JPEG 摘要写入清单。
 
+对于归档盘和训练盘分开的部署，在归档机用 `tools/pbiomon_stage_video.py --archive "$archive_root" --accepted "$accepted_archive_reviews" --out "$staged_video_dir"` 校验原件与标注版本，按获批 `frameId` 生成帧图和摘要索引。训练机接收帧目录、获批标注版本及训练照片，执行冻结时传 `--staged-video-frames "$staged_video_dir"`。冻结入口校验审批清单、原视频摘要、不可变标注版本、帧号、尺寸和帧图摘要。整段原视频保留在归档机。
+
 框坐标可提供显示像素 `xyxy`，或明确审核通过的 `coordinate_space`。照片的 `raw_65536` 和 `raw_pixels` 分别指定旧标尺和原图像素，程序依据实际照片 EXIF 同步旋转框与图。`canvas_600x440` 用于已确认的旧画布，用修正方向后的图片显示区域还原。`display_pixels` 适用于已核对在显示图或解码帧上的像素坐标。导出清单记录计算结果。独立补标的框或属性将对应下标填为 `null` 并附依据。
 
 旧库回归批准清单的每行包含 `sha256` 和 `exposure_evidence`，可通过 `split` 指定验证或测试，默认测试。

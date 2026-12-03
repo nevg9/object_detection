@@ -591,6 +591,40 @@ def verified_segment_index(inputs):
     return results
 
 
+def staged_video_inputs(root):
+    root = root.resolve()
+    return {
+        "staged_video_receipt": root / "receipt.json",
+        "staged_video_frame_index": root / "frame-index.jsonl.gz",
+    }
+
+
+def staged_video_index(inputs, approvals_sha):
+    receipt_path = inputs["staged_video_receipt"]
+    receipt = json.loads(receipt_path.read_bytes())
+    if (receipt["status"] != "archive_video_frames_staged"
+            or receipt["archive_reviews_sha256"] != approvals_sha):
+        raise ValueError("Staged video frames do not match the current approvals")
+    manifest = inputs["staged_video_frame_index"]
+    check_file(manifest, receipt["files"][manifest.name])
+    receipt_sha = checksum(receipt_path)
+    result = defaultdict(dict)
+    for row in records(manifest):
+        sha = media_key(row["media_sha256"])
+        key = resource_key("VIDEO", row["resource_id"])
+        identity = key, media_key(row["bundle_sha256"]), index(row["frame_id"])
+        if identity in result[sha]:
+            raise ValueError(f"Repeated staged video frame: {key} frame {identity[2]}")
+        result[sha][identity] = {
+            "size": row["display_size"], "jpeg": local_child(manifest.parent, row["jpeg_path"]),
+            "jpeg_sha256": media_key(row["jpeg_sha256"]), "decoded_timestamp_ms": row["decoded_timestamp_ms"],
+            "staged_video_receipt_sha256": receipt_sha, "offsets": {},
+        }
+    if sum(map(len, result.values())) != receipt["frame_count"]:
+        raise ValueError("Staged video frame count does not match its receipt")
+    return result
+
+
 def copy_verified_video_frames(references, frames, work, key, bundle, time_basis):
     images, times, provenance = {}, {}, {}
     for frame in frames:
@@ -610,7 +644,14 @@ def copy_verified_video_frames(references, frames, work, key, bundle, time_basis
             image.load()
         images[n] = target
         times[n] = str(Decimal(actual) / 1000) if type(actual) is int else None
-        if "segment" in source:
+        if "staged_video_receipt_sha256" in source:
+            times[n] = source["decoded_timestamp_ms"]
+            provenance[n] = {
+                "video_frame_source": "archive_staged_verified_jpeg",
+                "staged_jpeg_sha256": source["jpeg_sha256"],
+                "staged_video_receipt_sha256": source["staged_video_receipt_sha256"],
+            }
+        elif "segment" in source:
             provenance[n] = {
                 "video_frame_source": "verified_segment_jpeg",
                 "verified_segment_jpeg_sha256": source["jpeg_sha256"],
@@ -667,10 +708,11 @@ def write_lossless_training_frame(source, target, display_size, stored_size):
 
 
 def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
-                     video_prefix=None, video_segments=None, video_timing_index=None, excluded=None):
+                     video_prefix=None, video_segments=None, video_timing_index=None, staged_video=None, excluded=None):
     video_prefix = video_prefix or {}
     video_segments = video_segments or {}
     video_timing_index = video_timing_index or {}
+    staged_video = staged_video or {}
     seen = set()
     for review in plans:
         key, relative, bundle_path, source, bundle, annotations, provenance = version(args.archive, review)
@@ -689,12 +731,16 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                 raise ValueError(f"Held-out photo overlaps with historical training: {key}")
             if split != "train" and "train" in overlap["same_name_legacy_splits"]:
                 filename_clearance = evidence(review.get("filename_match_clearance"))
-        before = source.stat()
-        check_file(source, review["media_sha256"])
         frames = review["frames"]
         frame_ids = [row["frame_id"] for row in frames]
         if not frames or len(frame_ids) != len(set(frame_ids)):
             raise ValueError(f"Empty or repeated frame approval: {key}")
+        staged_refs = staged_video.get(review["media_sha256"], {})
+        use_staged = kind == "VIDEO" and all((key, review["bundle_sha256"], n) in staged_refs for n in frame_ids)
+        before = None
+        if not use_staged:
+            before = source.stat()
+            check_file(source, review["media_sha256"])
         if kind == "PHOTO" and (frame_ids != [None] or frames[0]["ts_ms"] is not None):
             raise ValueError(f"Photo approval must describe a single still: {key}")
         photo_geometry = None
@@ -734,7 +780,11 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                 prefix, segments = video_prefix.get(sha, {}), video_segments.get(sha, {})
                 if prefix.keys() & segments.keys():
                     raise ValueError(f"Same frame appears in both video recovery inputs: {sha}")
-                if prefix or segments:
+                if use_staged:
+                    images, times, frame_provenance = copy_verified_video_frames(
+                        staged_refs, frames, work, key, review["bundle_sha256"], time_basis,
+                    )
+                elif prefix or segments:
                     images, times, frame_provenance = copy_verified_video_frames(
                         {**prefix, **segments}, frames, work, key, review["bundle_sha256"], time_basis,
                     )
@@ -764,9 +814,10 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                     "archive_bundle_path": str(relative), "reviewed_frame": frame, "decoded_timestamp_ms": times[n],
                     **video_timing, **frame_provenance.get(n, {}),
                 }
-        after = source.stat()
-        if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
-            raise ValueError(f"Archive media changed during export: {source.name}")
+        if before is not None:
+            after = source.stat()
+            if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+                raise ValueError(f"Archive media changed during export: {source.name}")
 
 
 def legacy_samples(args, rows, reviewed_regression, excluded):
@@ -1023,7 +1074,9 @@ def freeze(args, stage):
     prefix_inputs = verified_prefix_inputs(prefix_root) if prefix_root is not None else {}
     segment_root = getattr(args, "verified_video_segments", None)
     segment_inputs = verified_segment_inputs(segment_root) if segment_root is not None else {}
-    video_evidence_inputs = {**prefix_inputs, **segment_inputs}
+    staged_root = getattr(args, "staged_video_frames", None)
+    staged_inputs = staged_video_inputs(staged_root) if staged_root is not None else {}
+    video_evidence_inputs = {**prefix_inputs, **segment_inputs, **staged_inputs}
     inputs.update(video_evidence_inputs)
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
     if photo_identity is not None:
@@ -1065,6 +1118,7 @@ def freeze(args, stage):
 
     video_prefix = verified_prefix_index(prefix_inputs) if prefix_inputs else {}
     video_segments = verified_segment_index(segment_inputs) if segment_inputs else {}
+    staged_video = staged_video_index(staged_inputs, input_hashes["archive_reviews"]) if staged_inputs else {}
     video_timing_index = {}
     timing_roots = getattr(args, "verified_video_timing", None)
     if timing_roots:
@@ -1095,7 +1149,8 @@ def freeze(args, stage):
         old_samples = legacy_samples(args, records(old_rows), old_approvals, excluded)
         new_samples = approved_archive(
             args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix,
-            video_segments=video_segments, video_timing_index=video_timing_index, excluded=excluded,
+            video_segments=video_segments, video_timing_index=video_timing_index, staged_video=staged_video,
+            excluded=excluded,
         )
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
@@ -1178,6 +1233,7 @@ def main():
     parser.add_argument("--verified-video-segments", type=Path, help="Verified IDR replay JPEG export directory")
     parser.add_argument("--verified-video-timing", type=Path, action="append",
                         help="Existing decoded video timing audit directory (may be repeated)")
+    parser.add_argument("--staged-video-frames", type=Path, help="Frames verified and staged beside the source archive")
     parser.add_argument("--compact-train-video", action="store_true",
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
     legacy = parser.add_mutually_exclusive_group(required=True)
