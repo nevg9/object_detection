@@ -21,6 +21,8 @@ class ReviewRequestTests(unittest.TestCase):
         attrs[0].update(gender="无法区分", unsupported={"original": [None, "kept"]})
         attrs.append(attrs[0].copy())
         photo["finalIdentification"]["boxes"].append(photo["finalIdentification"]["boxes"][0].copy())
+        for box in photo["finalIdentification"]["boxes"]:
+            box["attributeIndex"] = 1
         photo["finalIdentification"]["boxCount"] = 2
         other = record(rid="photo", species="s2")
         other["finalIdentification"]["boxes"] = []
@@ -80,6 +82,8 @@ class ReviewRequestTests(unittest.TestCase):
             photo_request = submitted["photo"]
             self.assertEqual(photo_request["source_annotations"][0]["attributes"], attrs)
             self.assertNotIn("attributes", photo_request["source_annotations"][1])
+            self.assertEqual([b["attributeIndex"] for b in photo_request["source_annotations"][0]["boxes"]], [1, 1])
+            self.assertNotIn("box_to_attribute_link_review", photo_request["pending"])
             self.assertIn("identification_items_missing", photo_request["pending"])
             self.assertEqual(photo_request["source_frames"][0]["source_box_refs"], [
                 {"species_id": "s1", "box_index": 0}, {"species_id": "s1", "box_index": 1},
@@ -100,3 +104,5 @@ class ReviewRequestTests(unittest.TestCase):
             self.assertEqual(set(report["files"]), {"photo-identities.jsonl.gz", "annotation-reviews.jsonl.gz"})
             self.assertEqual(report["counts"]["PHOTO:records"], 2)
             self.assertEqual(report["counts"]["VIDEO:records"], 1)
+            self.assertNotIn("PHOTO:review:box_to_attribute_link_review", report["counts"])
+            self.assertEqual(report["counts"]["VIDEO:review:box_to_attribute_link_review"], 1)

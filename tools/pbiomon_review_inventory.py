@@ -49,6 +49,13 @@ def photo_identities(db, stream, counts):
         })
 
 
+def box_links_present(boxes, attributes):
+    if not isinstance(attributes, list):
+        return False
+    return all(type(link) is int and 0 <= link < len(attributes)
+               for link in (box.get("attributeIndex") for box in boxes))
+
+
 def annotation_reviews(db, stream, counts, value_counts):
     query = """
         SELECT a.resource_type, r.resource_key, r.sha256, r.annotation_path,
@@ -87,10 +94,11 @@ def annotation_reviews(db, stream, counts, value_counts):
         else:
             if any(group.endswith((":UNKNOWN", ":UNSPECIFIED")) for group in source_units):
                 reasons.append("coordinate_contract_required")
-            if len(boxes) == 1 and len(attributes) == 1:
-                reasons.append("single_box_and_item_review")
-            else:
-                reasons.append("box_to_attribute_link_review")
+            if not box_links_present(boxes, attributes):
+                if len(boxes) == 1 and len(attributes) == 1:
+                    reasons.append("single_box_and_item_review")
+                else:
+                    reasons.append("box_to_attribute_link_review")
             if kind == "VIDEO":
                 reasons.append("decoded_frame_and_geometry_review")
         if attribute_status != "present":
@@ -181,7 +189,8 @@ def review_requests(db, archive, stream, counts):
             boxes = final["boxes"]
             box_count += len(boxes)
             if boxes:
-                pending.add("box_to_attribute_link_review")
+                if not box_links_present(boxes, final.get("attributes")):
+                    pending.add("box_to_attribute_link_review")
                 if any(not box.get("coordinateUnit") or box["coordinateUnit"] == "UNKNOWN" for box in boxes):
                     pending.add("coordinate_contract_required")
             else:

@@ -16,9 +16,10 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from pbiomon_freeze_dataset import (
-    add_samples, capture_link_groups, copy_verified_video_frames, freeze, photo_identity_groups,
+    VIDEO_TIMING_REPORTS, add_samples, box_pixels, capture_link_groups, copy_verified_video_frames, freeze,
+    photo_identity_groups, reviewed_boxes,
     validate_capture_splits, verified_prefix_index, verified_prefix_inputs, verified_segment_index,
-    verified_segment_inputs, video_frames,
+    verified_segment_inputs, verified_video_timing, video_frames,
 )
 from pbiomon_sync import resource_key
 from pbiomon_train import checksum
@@ -212,6 +213,58 @@ class PhotoIdentityTests(unittest.TestCase):
                     self.assertEqual(json.loads(excluded.getvalue())["reason"], "duplicate_displayed_photo")
 
 
+class NewAnnotationRulesTests(unittest.TestCase):
+    def test_canvas_coordinates_reverse_centered_scaling_after_exif(self):
+        raw = {"left": 60, "top": 88.75, "width": 60, "height": 75, "isAI": False}
+        pixels = box_pixels(raw, "canvas_600x440", (1600, 900), (900, 1600, 6))
+        self.assertEqual(pixels, (160, 100, 320, 300))
+
+    def test_canvas_conversion_rejects_source_coordinates_and_canvas_padding(self):
+        raw = {"left": 60, "top": 88.75, "width": 60, "height": 75, "isAI": False}
+        for change in ({"isAI": True}, {"coordinateSpace": "source"}, {"top": 20}, {"height": 0}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                box_pixels({**raw, **change}, "canvas_600x440", (1600, 900), (1600, 900, 1))
+
+    def accepted_frame(self):
+        final = {
+            "boxes": [{"attributeIndex": 1}, {"attributeIndex": 0}],
+            "attributes": [{"gender": "雄", "age": "成年"}, {"gender": "雌", "age": "幼体"}],
+        }
+        frame = {
+            "complete": True, "review_evidence": "Reviewed two targets", "display_size": [100, 80],
+            "frame_id": None, "ts_ms": None, "boxes": [
+                {"box_index": n, "species_id": "s", "species": "鹿", "gender": gender, "age": age,
+                 "xyxy": [10+10*n, 10, 25+10*n, 40], "coordinate_evidence": "Reviewed display pixels"}
+                for n, (gender, age) in enumerate((("雌性", "幼体"), ("雄性", "成体")))
+            ],
+        }
+        class_ids = {("鹿", "雄性", "成体"): 0, ("鹿", "雌性", "幼体"): 1}
+        return frame, {"s": {"finalIdentification": final}}, class_ids, [{"species_ids": ["s"]}]*2
+
+    def test_v15_uses_explicit_box_to_attribute_link(self):
+        labels, resolved = reviewed_boxes(*self.accepted_frame())
+        self.assertEqual([label[0] for label in labels], [1, 0])
+        self.assertEqual([box["attribute_index"] for box in resolved["boxes"]], [1, 0])
+        self.assertEqual(resolved["boxes"][0]["association_evidence"], "finalIdentification.boxes[].attributeIndex")
+
+    def test_wrong_api_link_and_missing_source_age_fail_closed(self):
+        frame, annotations, classes, registry = self.accepted_frame()
+        final = annotations["s"]["finalIdentification"]
+        frame["boxes"][0]["attribute_index"] = 0
+        with self.assertRaisesRegex(ValueError, "disagrees with the API"):
+            reviewed_boxes(frame, annotations, classes, registry)
+        del frame["boxes"][0]["attribute_index"]
+        final["attributes"][1]["age"] = None
+        with self.assertRaisesRegex(ValueError, "gender/age disagrees"):
+            reviewed_boxes(frame, annotations, classes, registry)
+        final["boxes"][0]["attributeIndex"] = 8
+        with self.assertRaisesRegex(ValueError, "outside the source identification items"):
+            reviewed_boxes(frame, annotations, classes, registry)
+        frame["boxes"][0].update(attribute_index=None, association_evidence="Independent review corrected the item")
+        _, resolved = reviewed_boxes(frame, annotations, classes, registry)
+        self.assertIsNone(resolved["boxes"][0]["attribute_index"])
+
+
 class VideoTimingTests(unittest.TestCase):
     def media_commands(self, container_start="0.000000", *, frame_durations=False):
         def run(command, **_options):
@@ -272,6 +325,46 @@ class VideoTimingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing valid duration for frame-end timestamp"):
                 video_frames(Path("test.mp4"), frames, Path(directory), time_basis="frame_end")
         self.assertEqual(commands.call_count, 1)
+
+    def test_verified_offsets_select_frames_without_another_probe(self):
+        frames = [{"frame_id": 0, "ts_ms": 41}, {"frame_id": 1, "ts_ms": 90}]
+        verified = {0: "41", 1: "90.494"}
+        with tempfile.TemporaryDirectory() as directory, self.media_commands() as commands:
+            images, offsets = video_frames(Path("test.mp4"), frames, Path(directory), verified_offsets=verified)
+            self.assertEqual(list(images), [0, 1])
+            self.assertEqual(offsets, verified)
+            self.assertEqual(commands.call_count, 1)
+            self.assertEqual(commands.call_args.args[0][0], "ffmpeg")
+
+    def test_saved_timing_applies_only_to_matching_video_and_annotation_version(self):
+        base = {"type": "VIDEO", "resource_id": "sample", "media_sha256": "a"*64, "bundle_sha256": "b"*64}
+        for status, basis, audited in (
+            ("annotation_reference_review_index_checked", "container_start", [0, [41], 0, 41000, 100, 80]),
+            ("actual_frame_end_clock_replays_completed", "frame_end", [0, 41, 0, 41000, 41000, 0]),
+        ):
+            with self.subTest(basis=basis), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                name, columns = VIDEO_TIMING_REPORTS[status]
+                manifest = root / name
+                with gzip.open(manifest, "wt") as stream:
+                    stream.write(json.dumps({
+                        "approval_header": base, "resource_key": resource_key("VIDEO", "sample"),
+                        "compatible_time_bases": [basis], "basis": basis, "status": "frame_end_replay_verified",
+                        "frames": [audited],
+                    }) + "\n")
+                receipt = root / "receipt.json"
+                receipt.write_text(json.dumps({"status": status, "frame_fields": columns,
+                                              "files": {name: checksum(manifest)}}))
+                review = {**base, "video_time_basis": basis, "frames": [{"frame_id": 0, "ts_ms": 41}]}
+                _, proofs = verified_video_timing([root], [review])
+                self.assertEqual(proofs, {("sample", "a"*64, "b"*64, basis): (checksum(receipt), {0: "41"})})
+                for change in ({"bundle_sha256": "c"*64}, {"media_sha256": "c"*64},
+                               {"frames": [{"frame_id": 1, "ts_ms": 41}]}):
+                    _, proofs = verified_video_timing([root], [{**review, **change}])
+                    self.assertEqual(proofs, {})
+                review["frames"][0]["ts_ms"] = 42
+                with self.assertRaisesRegex(ValueError, "disagrees with the approval"):
+                    verified_video_timing([root], [review])
 
 
 class VerifiedVideoPrefixTests(unittest.TestCase):

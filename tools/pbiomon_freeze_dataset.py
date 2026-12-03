@@ -32,6 +32,17 @@ VIDEO_CLOCK_FIELDS = {
     "first_decoded_frame": "relative_first_decode_us",
     "container_start": "relative_container_us",
 }
+VIDEO_TIMING_REPORTS = {
+    "annotation_reference_review_index_checked": (
+        "decoded-frame-review-evidence.jsonl.gz",
+        ("frame_id", "raw_source_times_ms", "relative_to_first_decode_us", "relative_to_container_us",
+         "coded_width", "coded_height"),
+    ),
+    "actual_frame_end_clock_replays_completed": (
+        "frame-end-review-evidence.jsonl.gz",
+        ("frame_id", "source_ts_ms", "relative_pts_us", "frame_duration_us", "frame_end_us", "abs_error_us"),
+    ),
+}
 
 
 def evidence(value):
@@ -89,7 +100,7 @@ def check_box(corners, size):
 
 def box_pixels(raw, space, display_size, photo_geometry=None):
     """Convert a source box using a coordinate space confirmed in its review."""
-    if space not in ("display_pixels", "raw_pixels", "raw_65536") or raw is None:
+    if space not in ("display_pixels", "raw_pixels", "raw_65536", "canvas_600x440") or raw is None:
         raise ValueError("Each box needs resolved pixels or a confirmed source coordinate space")
     left, top, width, height = (raw.get(key) for key in ("left", "top", "width", "height"))
     if not all(type(value) in (int, float) and math.isfinite(value) for value in (left, top, width, height)):
@@ -104,6 +115,21 @@ def box_pixels(raw, space, display_size, photo_geometry=None):
     expected = (raw_height, raw_width) if orientation in (5, 6, 7, 8) else (raw_width, raw_height)
     if tuple(display_size) != expected:
         raise ValueError("Reviewed display dimensions disagree with the photo orientation")
+    if space == "canvas_600x440":
+        if raw.get("coordinateSpace") != "canvas" and (raw.get("isAI") or raw.get("coordinateSpace") == "source"):
+            raise ValueError("Source box conflicts with the legacy canvas rule")
+        left, top, right, bottom = check_box(corners, (600, 440))
+        w, h = display_size
+        dw, dh = min(600, 440*w/h), min(440, 600*h/w)
+        dx, dy = (600-dw)/2, (440-dh)/2
+        if left < dx or top < dy or right > dx+dw or bottom > dy+dh:
+            raise ValueError("Canvas box crosses the displayed photo boundary")
+        # Clamp roundoff only after checking that the box is inside the displayed photo.
+        pixels = (
+            (left-dx)/dw*w, (top-dy)/dh*h,
+            min((right-dx)/dw, 1)*w, min((bottom-dy)/dh, 1)*h,
+        )
+        return check_box(pixels, display_size)
     ref_width, ref_height = (65536, 65536) if space == "raw_65536" else (raw_width, raw_height)
     left, top, right, bottom = check_box(corners, (ref_width, ref_height))
     x1, y1, x2, y2 = left/ref_width, top/ref_height, right/ref_width, bottom/ref_height
@@ -158,14 +184,30 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
                 raise ValueError(f"Source box timestamp conflict: {identity}")
             seen.add(identity)
         evidence(box["coordinate_evidence"])
-        evidence(box["association_evidence"])
         gender, age = box["gender"], box["age"]
         if gender not in GENDERS.values() or age not in AGES.values():
             raise ValueError("Each accepted box needs explicit standardized gender and age")
-        attribute_index = box["attribute_index"]
+        attributes = original.get("attributes")
+        association = box.get("association_evidence")
+        independent_item = "attribute_index" in box and box["attribute_index"] is None
+        if source_box is not None and "attributeIndex" in source_box and not independent_item:
+            source_index = index(source_box["attributeIndex"])
+            if not isinstance(attributes, list) or source_index >= len(attributes):
+                raise ValueError("API attributeIndex is outside the source identification items")
+            attribute_index = index(box.get("attribute_index", source_index))
+            if attribute_index != source_index:
+                raise ValueError("Reviewed attribute index disagrees with the API attributeIndex")
+            if association is None:
+                association = "finalIdentification.boxes[].attributeIndex"
+        else:
+            attribute_index = box["attribute_index"]
+        evidence(association)
         if attribute_index is not None:
-            item = original["attributes"][index(attribute_index)]
-            if GENDERS.get(item["gender"]) != gender or AGES.get(item["age"]) != age:
+            number = index(attribute_index)
+            if not isinstance(attributes, list) or number >= len(attributes):
+                raise ValueError("Reviewed attribute index is outside the source identification items")
+            item = attributes[number]
+            if GENDERS.get(item.get("gender")) != gender or AGES.get(item.get("age")) != age:
                 raise ValueError("Reviewed gender/age disagrees with the linked identification item")
         code = class_ids[box["species"], gender, age]
         registered_ids = registry[code].get("species_ids")
@@ -175,14 +217,16 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
         if pixels is None:
             pixels = box_pixels(source_box, box.get("coordinate_space"), (w, h), photo_geometry)
         x1, y1, x2, y2 = check_box(pixels, (w, h))
-        resolved_boxes.append({**box, "xyxy": (x1, y1, x2, y2)})
+        resolved_boxes.append({
+            **box, "attribute_index": attribute_index, "association_evidence": association, "xyxy": (x1, y1, x2, y2),
+        })
         labels.append((code, (x1+x2)/(2*w), (y1+y2)/(2*h), (x2-x1)/w, (y2-y1)/h))
     if seen != expected or (frame_id is None and species_seen != annotations.keys()):
         raise ValueError("Reviewed boxes do not cover the archived targets")
     return labels, {**frame, "boxes": resolved_boxes}
 
 
-def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
+def probe_video_offsets(source, frames, time_basis):
     entries = "frame=best_effort_timestamp_time"
     if time_basis == "container_start":
         entries += ":format=start_time"
@@ -229,6 +273,13 @@ def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
         if abs(actual - index(frame["ts_ms"])) > 1:
             raise ValueError(f"Decoded video timestamp disagrees at frame {n}")
         offsets[n] = str(actual)
+    return offsets
+
+
+def video_frames(source, frames, work, *, time_basis="first_decoded_frame", verified_offsets=None):
+    offsets = probe_video_offsets(source, frames, time_basis) if verified_offsets is None else verified_offsets
+    if offsets.keys() != {index(frame["frame_id"]) for frame in frames}:
+        raise ValueError("Video timing offsets do not cover the approved frame IDs")
     expr_path = work / "frames.filter"
     expr_path.write_text("select=" + "+".join(f"eq(n\\,{n})" for n in sorted(offsets)), encoding="ascii")
     subprocess.run([
@@ -240,6 +291,70 @@ def video_frames(source, frames, work, *, time_basis="first_decoded_frame"):
     if len(images) != len(offsets):
         raise ValueError("Decoded frame count does not match the reviewed frame list")
     return dict(zip(sorted(offsets), images)), offsets
+
+
+def verified_video_timing(roots, plans):
+    """Read prior time checks for the exact media, annotation and frames in use."""
+    requested = {
+        (plan["resource_id"], plan["media_sha256"], plan["bundle_sha256"],
+         plan.get("video_time_basis", "first_decoded_frame")):
+        {index(frame["frame_id"]): index(frame["ts_ms"]) for frame in plan["frames"]}
+        for plan in plans if plan["type"] == "VIDEO"
+    }
+    files, verified = {}, {}
+    for number, root in enumerate(roots, 1):
+        root = root.resolve()
+        receipt_path = local_child(root, "receipt.json")
+        raw = receipt_path.read_bytes()
+        receipt_sha = hashlib.sha256(raw).hexdigest()
+        receipt = json.loads(raw)
+        report = VIDEO_TIMING_REPORTS.get(receipt.get("status"))
+        if report is None or tuple(receipt.get("frame_fields", ())) != report[1]:
+            raise ValueError(f"Unsupported verified video timing report: {root}")
+        name, columns = report
+        manifest_sha = receipt["files"][name]
+        manifest = check_file(local_child(root, name), manifest_sha)
+        files[f"video_timing_receipt_{number}"] = (receipt_path, receipt_sha)
+        files[f"video_timing_index_{number}"] = (manifest, manifest_sha)
+        frame_end = receipt["status"] == "actual_frame_end_clock_replays_completed"
+        for row in records(manifest):
+            header = row["approval_header"]
+            resource_id = header["resource_id"]
+            identity = resource_id, header["media_sha256"], header["bundle_sha256"]
+            if frame_end:
+                if row.get("basis") != "frame_end" or row.get("status") != "frame_end_replay_verified":
+                    continue
+                bases = ("frame_end",)
+            else:
+                bases = tuple(basis for basis in row["compatible_time_bases"] if basis in VIDEO_CLOCK_FIELDS)
+            for basis in bases:
+                key = (*identity, basis)
+                targets = requested.get(key)
+                if not targets:
+                    continue
+                if header["type"] != "VIDEO" or row["resource_key"] != resource_key("VIDEO", resource_id):
+                    raise ValueError(f"Invalid verified timing resource: {resource_id}")
+                offsets = {}
+                for frame in row["frames"]:
+                    if len(frame) != len(columns):
+                        raise ValueError(f"Malformed verified timing frame: {resource_id}")
+                    frame_id = index(frame[0])
+                    if frame_id not in targets:
+                        continue
+                    expected = targets[frame_id]
+                    if frame_end:
+                        original_times, actual_us = [frame[1]], frame[4]
+                    else:
+                        original_times, actual_us = frame[1], frame[2 if basis == "first_decoded_frame" else 3]
+                    if (frame_id in offsets or type(actual_us) is not int or original_times != [expected]
+                            or abs(actual_us-expected*1000) > 1000):
+                        raise ValueError(f"Verified timing disagrees with the approval: {resource_id} frame {frame_id}")
+                    offsets[frame_id] = str(Decimal(actual_us)/1000)
+                if offsets.keys() == targets.keys():
+                    if key in verified:
+                        raise ValueError(f"Repeated verified timing for video {resource_id}")
+                    verified[key] = (receipt_sha, offsets)
+    return files, verified
 
 
 def verified_prefix_inputs(root):
@@ -532,9 +647,11 @@ def write_lossless_training_frame(source, target, display_size, stored_size):
         raise ValueError(f"Lossless WebP changed the training input pixels: {source.name}")
 
 
-def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *, video_prefix=None, video_segments=None):
+def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
+                     video_prefix=None, video_segments=None, video_timing_index=None):
     video_prefix = video_prefix or {}
     video_segments = video_segments or {}
+    video_timing_index = video_timing_index or {}
     seen = set()
     for review in plans:
         key, relative, bundle_path, source, bundle, annotations, provenance = version(args.archive, review)
@@ -589,7 +706,12 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                         {**prefix, **segments}, frames, work, key, review["bundle_sha256"], time_basis,
                     )
                 else:
-                    images, times = video_frames(source, frames, work, time_basis=time_basis)
+                    verified_offsets = None
+                    timing = video_timing_index.get((review["resource_id"], sha, review["bundle_sha256"], time_basis))
+                    if timing is not None:
+                        video_timing["video_timing_receipt_sha256"], verified_offsets = timing
+                    images, times = video_frames(source, frames, work, time_basis=time_basis,
+                                                 verified_offsets=verified_offsets)
             else:
                 path = work / "photo.jpg"
                 training_photo(source, path, frames[0]["display_size"])
@@ -845,8 +967,8 @@ def freeze(args, stage):
     prefix_inputs = verified_prefix_inputs(prefix_root) if prefix_root is not None else {}
     segment_root = getattr(args, "verified_video_segments", None)
     segment_inputs = verified_segment_inputs(segment_root) if segment_root is not None else {}
-    video_recovery_inputs = {**prefix_inputs, **segment_inputs}
-    inputs.update(video_recovery_inputs)
+    video_evidence_inputs = {**prefix_inputs, **segment_inputs}
+    inputs.update(video_evidence_inputs)
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
     if photo_identity is not None:
         photo_members, display_groups = photo_identity_groups(identity_receipt, identity_manifest)
@@ -887,6 +1009,15 @@ def freeze(args, stage):
 
     video_prefix = verified_prefix_index(prefix_inputs) if prefix_inputs else {}
     video_segments = verified_segment_index(segment_inputs) if segment_inputs else {}
+    video_timing_index = {}
+    timing_roots = getattr(args, "verified_video_timing", None)
+    if timing_roots:
+        timing_files, video_timing_index = verified_video_timing(
+            timing_roots, records(args.accepted, compressed=archive_compressed),
+        )
+        for name, (path, sha) in timing_files.items():
+            video_evidence_inputs[name] = inputs[name] = path
+            input_hashes[name] = sha
     old_rows = check_file(args.legacy_partitions / "legacy-partitions.jsonl.gz", old["files"]["legacy-partitions.jsonl.gz"])
     overlaps = check_file(args.legacy_partitions / "archive-photo-overlap.jsonl.gz", old["files"]["archive-photo-overlap.jsonl.gz"])
     plans = records(args.accepted, compressed=archive_compressed)
@@ -902,6 +1033,7 @@ def freeze(args, stage):
         (stage / "labels" / split).mkdir(parents=True)
     new_samples = approved_archive(
         args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix, video_segments=video_segments,
+        video_timing_index=video_timing_index,
     )
     counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
     with (
@@ -951,7 +1083,7 @@ def freeze(args, stage):
             shutil.copyfile(inputs[key], stage / name)
             check_file(stage / name, input_hashes[key])
             artifacts += (name,)
-    for key, path in video_recovery_inputs.items():
+    for key, path in video_evidence_inputs.items():
         name = f"metadata/{key}{''.join(path.suffixes)}"
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, stage / name)
@@ -983,6 +1115,8 @@ def main():
     parser.add_argument("--photo-identity", type=Path, help="Completed reviewed displayed-photo identity audit directory")
     parser.add_argument("--verified-video-prefix", type=Path, help="Completed verified prefix JPEG export directory")
     parser.add_argument("--verified-video-segments", type=Path, help="Verified IDR replay JPEG export directory")
+    parser.add_argument("--verified-video-timing", type=Path, action="append",
+                        help="Existing decoded video timing audit directory (may be repeated)")
     parser.add_argument("--compact-train-video", action="store_true",
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
     legacy = parser.add_mutually_exclusive_group(required=True)

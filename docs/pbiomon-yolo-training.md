@@ -16,10 +16,18 @@
 ## 数据加工与评估
 
 1. 旧库位于 `image3:/mnt/data2/all_species_240916/animal_action`，保留原媒体和标签。验证相同名称的训练/验证样本的内容，对跨集合的近重复和同一拍摄事件分组。利用 `no_target`、`human_action` 做未配标签图片的来源核验。若评估和训练仍包含人的检测类别，含人但缺框的图进入补标复核。
-2. 新库位于 `image0:/mnt/data2/pbiomon_yolo`，冻结已采集数据、逐资源媒体摘要和逐物种标注版本。按尺寸、EXIF 方向、监测单元、拍摄时段核对参考画面和坐标变换。使用可验证的框与鉴定项关联，视频框必须对齐原解码帧和时间。保留无法转换、缺框和冲突原因，避免把漏标动物作为背景。详见 [归档和导出规则](pbiomon-download.md)。
+2. 新库位于 `image0:/mnt/data2/pbiomon_yolo`，按下文的新版数据处理规则冻结媒体摘要、标注版本、逐框小类和视频帧依据。归档规范见 [归档和导出规则](pbiomon-download.md)。
 3. 类别注册表初版保留现网 1,167 个小类 ID，明确记录新库 `speciesId` 与旧名、性别、年龄的映射。经核准的新小类在末尾添加，并在 A 中核对旧检测头是否按旧 ID 保留。数据冻结后输出 `data.yaml`、`classes.json`、样本清单、逐类计数和排除表。所有通过验收并划进训练集的样本都纳入。
 4. 冻结旧场景回归集与新独立测试集。旧回归集剔除历史训练同图及同场景近重复事件；新独立测试集按站点、拍摄事件和原视频分组，核对旧模型训练暴露。只用验证集选权重与阈值。最终在相同测试集比较现网和 A/B/C。
 5. 主指标为小类 `mAP50–95` 和固定阈值宏平均 F1。核对旧核心类召回、新站点、昼夜、小目标、长尾、照片和视频、背景误报，记录有真值的类别数和每类样本量。在同规格 T4 上测 TensorRT 输出和 P95 延迟。初始验收建议为新场景指标改善、旧核心类召回下降不超过 2 个百分点，背景误报和延迟满足现网预算。正式训练前冻结指标口径和门槛。
+
+### 新版数据处理规则
+
+1. **只补拉标注。** 在现有归档上按原鉴定日期范围执行 `--annotations-only`，复用已归档媒体。每次冻结都绑定原片 SHA256、不可变标注摘要和源框下标。v1.5 的 `boxes[].attributeIndex` 直接索引同一条物种记录的 `finalIdentification.attributes[]`，允许多个框引用同一鉴定项。旧响应缺该字段的框仍需原始逐对象证据或独立补标。
+2. **照片框按确认的坐标系换算。** 显示像素、原图像素和 `65536` 旧标尺沿用现有分支。按平台 12 月 3 日确认的旧画布规则，对明确属于画布的框，或符合历史兼容条件且复核通过的框，使用 `canvas_600x440`。历史兼容条件是框未标记为 AI 或原图坐标，且原矩形为正面积并完整落在 `600×440` 内。使用 EXIF 修正后的图片宽高 `W,H`，以 `s=min(600/W,440/H)` 等比居中，先从两角扣掉留白偏移，再除以缩放比例。框跨进留白、坐标系不明或无法与目标对齐时进入复核。C061 等实图叠框支持这条分支，兼容规则的命中数作为候选规模。
+3. **视频按原 `frameId` 取帧。** 从原片解码的显示顺序按零起始帧号提取。首次验收按该原片实际时基核对 `tsMs`，包括首个显示帧、容器起点和帧结束时间。原片摘要、标注摘要、时基和目标帧均匹配已有回执时，直接按帧号严格解码并沿用已核验的时间值。异常原片复用已验证的前缀和独立关键帧后段。当前 1,420,826 条资源帧引用中有 1,415,976 条已确认可定位，本轮排除尚未恢复的 4,850 条帧引用。同片其它已验证帧继续参与筛选。
+4. **小类筛选以完整画面为单位。** 类别为物种、性别、年龄的组合。明确标注的“无法区分”按现有字典保留，空值或只描述群体的性别年龄、零面积框、未校正坐标和漏框写入待复核原因。本轮跳过无法补齐完整小类标签的照片或视频帧，避免把画面里剩下的动物当成背景。正面积的小框按训练分辨率复核可辨性。`--accepted` 只收录框位置、逐框小类和整帧覆盖均通过的样本。
+5. **冻结同一版数据再续训。** 沿用旧库训练和历史回归清单，新库按同一拍摄事件、相同内容和原视频做分组，提供新库训练、独立新库测试和验证输入。现网微调、YOLO11m 和 YOLO26m 使用同一类别表与数据回执。已经核验的素材规模和通过整帧标签、划分验收的规模分别统计。
 
 ## 过程记录
 
@@ -445,23 +453,25 @@ python3 tools/pbiomon_classes.py extend \
 
 在归档机用 `python3 tools/pbiomon_review_inventory.py --archive "$archive_root" --out "$review_dir" --review-requests` 生成待复核清单。每个资源的 `approval_header` 提供冻结所需的原件和不可变标注摘要。`source_annotations` 保存框、属性项、备注以及逐物种摘要和原始 API 页。`source_frames` 用物种 ID 和从 0 开始的框索引引用原数组，并保留每个视频框的原始时刻。缺少帧号的框列入 `unlocated_source_boxes`，其他待核字段列入 `pending`。
 
-审核完成后，把对应的 `approval_header` 字段写入 `--accepted` 清单，再填已核验的 `split`、`group_id` 和 `frames`。从相同标注摘要引用已核定的 `box_index` 和 `attribute_index`，独立补标记录附原图核验和补标依据。
+审核完成后，把对应的 `approval_header` 字段写入 `--accepted` 清单，再填已核验的 `split`、`group_id` 和 `frames`。从相同标注摘要引用已核定的 `box_index`。对 v1.5 的源框，导出器可直接读取 `attributeIndex` 作为 `attribute_index` 和关联依据，并核对对应鉴定项的性别、年龄。若显式填非空 `attribute_index`，应与 API 一致。旧标注引用已经核定的 `attribute_index` 和 `association_evidence`，独立补标记录附原图核验和补标依据。
 
 用 `--capture-links` 提供照片和视频的同拍摄事件复核清单，支持 JSONL 和 gzip 文件。导出器读取 `review` 为 `same_capture_event` 且有 `review_evidence` 的关系，按两端的资源键和原媒体 SHA256 校验。属于同一关系组的图片和视频帧必须位于同一划分，旧库中与该组媒体摘要一致的图片也遵守此约束。冻结清单记录 `capture_link_group`，回执校验 `metadata/` 中保留的复核证据副本。
 
 有同画面照片核验回执时，传 `--photo-identity` 及其目录，例如训练机上的 `/mnt/data2/pbiomon-training-v1/preflight/late-photo-display-identity-input-20261129-042939`。导出入口读取 `receipt.json` 和摘要匹配的 `photo-display-identity-groups.jsonl.gz`，把该证据合入同源划分检查，并记录 `displayed_rgb_sha256`。两份输入证据均由冻结回执锁定。
 
-每个帧记录包含实际显示宽高 `display_size`、复核依据 `review_evidence` 和完整覆盖标记 `complete`。照片的 `frame_id` 和 `ts_ms` 均为 `null`。视频使用原始帧序与时间戳。每个框记录提供 `species_id`、源 `box_index`、已确认的 `attribute_index`、标准化 `species/gender/age`、`coordinate_evidence` 和 `association_evidence`。
+每个帧记录包含实际显示宽高 `display_size`、复核依据 `review_evidence` 和完整覆盖标记 `complete`。照片的 `frame_id` 和 `ts_ms` 均为 `null`。视频使用原始帧序与时间戳。每个框记录提供 `species_id`、源 `box_index`、标准化 `species/gender/age` 和 `coordinate_evidence`。导出清单保留已核定的 `attribute_index` 和 `association_evidence`。
 
 视频 `ts_ms` 默认以首个解码显示帧为零。已核准以容器起点为零的资源，复核输入需写入 `video_time_basis: container_start` 和 `video_time_basis_evidence`。导出清单随视频帧记录所用基准，仍按原始帧号及该基准验收时间偏差。
 
 已核准使用当前帧结束时间的资源，填 `video_time_basis: frame_end` 和 `video_time_basis_evidence`。导出器以首个显示帧的起点为零，用该帧的解码时间加原帧时长核对 `ts_ms`，按原 `frame_id` 提取画面。冻结清单记录时间基准及依据。
 
+已核验的正常原片可传 `--verified-video-timing`，指向含 `receipt.json` 和 `decoded-frame-review-evidence.jsonl.gz` 的时序核验目录。使用帧结束时间的素材可再传一次该选项，目录含 `receipt.json` 和 `frame-end-review-evidence.jsonl.gz`。仅在回执索引摘要、原片摘要、标注版本、时基和全部获批帧相符时跳过重复 `ffprobe`，按 `frame_id` 严格解码。版本变更或回执覆盖不全的资源走完整时序校验。使用的时序回执和索引随冻结数据封存。
+
 已逐框验收的异常原视频可以显式传 `--verified-video-prefix "$coded_frame_review_dir"`，其中目录是带 `coded-frame-review-index.jsonl.gz` 的已验收前缀 JPEG 导出目录。原视频、获批帧对应的 JPEG、目录回执及其上级目录的前缀证据须在导出机可读。导出器校验原件摘要、标注版本、帧号、已确认时基、画面尺寸和 JPEG 摘要，将逐帧来源及画面校验值写入清单，将 5 份证据写入冻结回执。原件默认走全片严格解码。
 
 已核验的损坏点后段可传 `--verified-video-segments "$later_frame_review_dir"`。目录包含 `receipt.json`、`later-frame-review-index.jsonl.gz`、`source-scan-selection.json`、`source-segment-results.jsonl.gz` 和获批帧的 JPEG。该选项可和 `--verified-video-prefix` 同时使用。导出器按同一版原标注和已核准 `frame_id` 取图，将 IDR 起点、逐片核验回执和 JPEG 摘要写入清单。
 
-框坐标可提供显示像素 `xyxy`，或明确审核通过的 `coordinate_space`。照片的 `raw_65536` 和 `raw_pixels` 分别指定旧标尺和原图像素，程序依据实际照片 EXIF 同步旋转框与图。`display_pixels` 适用于已核对在显示图或解码帧上的像素坐标。导出清单记录计算结果。独立补标的框或属性将对应下标填为 `null` 并附依据。
+框坐标可提供显示像素 `xyxy`，或明确审核通过的 `coordinate_space`。照片的 `raw_65536` 和 `raw_pixels` 分别指定旧标尺和原图像素，程序依据实际照片 EXIF 同步旋转框与图。`canvas_600x440` 用于已确认的旧画布，用修正方向后的图片显示区域还原。`display_pixels` 适用于已核对在显示图或解码帧上的像素坐标。导出清单记录计算结果。独立补标的框或属性将对应下标填为 `null` 并附依据。
 
 旧库回归批准清单的每行包含 `sha256` 和 `exposure_evidence`，可通过 `split` 指定验证或测试，默认测试。
 
