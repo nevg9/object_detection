@@ -18,7 +18,7 @@ import tempfile
 
 from PIL import Image, ImageOps
 
-from pbiomon_classes import AGES, GENDERS, load_registry
+from pbiomon_classes import AGES, GENDERS, identification_items_absent, load_registry, missing_trait, normalize_trait
 from pbiomon_legacy_partitions import emit, records
 from pbiomon_stage_legacy import check_cache, image_path as cached_image, media_key, ready_image
 from pbiomon_sync import digest, resource_key
@@ -28,6 +28,9 @@ from pbiomon_train import (
 
 
 SPLITS = ("train", "val", "test")
+MIN_TRAIN_BOX_SIDE = 4
+MAX_TRAIN_BOX_ASPECT = 20
+LEGACY_EDGE_TOLERANCE = 1e-6
 VIDEO_CLOCK_FIELDS = {
     "first_decoded_frame": "relative_first_decode_us",
     "container_start": "relative_container_us",
@@ -87,15 +90,34 @@ def version(path_root, review):
     return key, relative, bundle_path, source, bundle, annotations, provenance
 
 
+class BoxGeometryError(ValueError):
+    def __init__(self, message, reason="invalid_box_geometry"):
+        super().__init__(message)
+        self.reason = reason
+
+
 def check_box(corners, size):
+    if not isinstance(corners, (list, tuple)) or len(corners) != 4:
+        raise BoxGeometryError("Approved box needs four corner coordinates")
     left, top, right, bottom = corners
     width, height = size
     if not (
         all(type(value) in (int, float) for value in corners)
         and 0 <= left < right <= width and 0 <= top < bottom <= height
     ):
-        raise ValueError("Approved box is outside its reference image")
+        raise BoxGeometryError("Approved box is outside its reference image or has no area")
     return left, top, right, bottom
+
+
+def check_training_box(width, height, display_size):
+    if not (math.isfinite(width) and math.isfinite(height) and min(width, height) > 0):
+        raise BoxGeometryError("Training box has invalid dimensions")
+    scale = TRAIN_IMAGE_SIZE / max(display_size)
+    short, long = sorted((width*scale, height*scale))
+    if short < MIN_TRAIN_BOX_SIDE:
+        raise BoxGeometryError(f"Box short side is {short:.3f} px at {TRAIN_IMAGE_SIZE} input", "box_too_small")
+    if long > MAX_TRAIN_BOX_ASPECT * short:
+        raise BoxGeometryError(f"Box aspect ratio is {long/short:.3f}:1", "box_aspect_ratio")
 
 
 def box_pixels(raw, space, display_size, photo_geometry=None):
@@ -104,7 +126,7 @@ def box_pixels(raw, space, display_size, photo_geometry=None):
         raise ValueError("Each box needs resolved pixels or a confirmed source coordinate space")
     left, top, width, height = (raw.get(key) for key in ("left", "top", "width", "height"))
     if not all(type(value) in (int, float) and math.isfinite(value) for value in (left, top, width, height)):
-        raise ValueError("Source box has missing or invalid coordinates")
+        raise BoxGeometryError("Source box has missing or invalid coordinates")
     corners = left, top, left + width, top + height
     if space == "display_pixels":
         return check_box(corners, display_size)
@@ -123,7 +145,7 @@ def box_pixels(raw, space, display_size, photo_geometry=None):
         dw, dh = min(600, 440*w/h), min(440, 600*h/w)
         dx, dy = (600-dw)/2, (440-dh)/2
         if left < dx or top < dy or right > dx+dw or bottom > dy+dh:
-            raise ValueError("Canvas box crosses the displayed photo boundary")
+            raise BoxGeometryError("Canvas box crosses the displayed photo boundary")
         # Clamp roundoff only after checking that the box is inside the displayed photo.
         pixels = (
             (left-dx)/dw*w, (top-dy)/dh*h,
@@ -151,7 +173,53 @@ def box_pixels(raw, space, display_size, photo_geometry=None):
     return check_box(tuple(value * size for value, size in zip(oriented[orientation], (w, h, w, h))), display_size)
 
 
-def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None):
+def reviewed_traits(box, source_box, items):
+    attribute_index = box.get("attribute_index")
+    association = box.get("association_evidence")
+    independent_item = "attribute_index" in box and attribute_index is None
+    source_link = source_box is not None and "attributeIndex" in source_box
+    no_source_items = source_box is not None and not source_link and identification_items_absent(items)
+    item = None
+    if source_link and not independent_item:
+        source_index = index(source_box["attributeIndex"])
+        if not isinstance(items, list) or source_index >= len(items):
+            raise ValueError("API attributeIndex is outside the source identification items")
+        attribute_index = index(box.get("attribute_index", source_index))
+        if attribute_index != source_index:
+            raise ValueError("Reviewed attribute index disagrees with the API attributeIndex")
+        if association is None:
+            association = "finalIdentification.boxes[].attributeIndex"
+    if attribute_index is not None:
+        number = index(attribute_index)
+        if not isinstance(items, list) or number >= len(items):
+            raise ValueError("Reviewed attribute index is outside the source identification items")
+        item = items[number]
+        if not isinstance(item, dict):
+            raise ValueError("Linked identification item must be an object")
+    elif no_source_items and association is None:
+        item = {}
+        association = "source_has_no_identification_items"
+    elif not independent_item:
+        raise ValueError("Missing reviewed attribute index")
+    evidence(association)
+    traits = []
+    for field, categories in (("gender", GENDERS), ("age", AGES)):
+        value = box.get(field)
+        if item is not None:
+            expected = normalize_trait(item.get(field), categories)
+            trait = expected if missing_trait(value) else normalize_trait(value, categories)
+            if trait != expected:
+                raise ValueError("Reviewed gender/age disagrees with the linked identification item")
+        else:
+            trait = normalize_trait(value, categories)
+        if trait is None:
+            raise ValueError(f"Unsupported reviewed {field} for a small-class label")
+        traits.append(trait)
+    gender, age = traits
+    return gender, age, attribute_index, association
+
+
+def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None, *, training=False):
     if frame["complete"] is not True or not frame["boxes"]:
         raise ValueError("The review must cover all targets in the frame")
     evidence(frame["review_evidence"])
@@ -182,41 +250,20 @@ def reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry=None)
             source_box = original["boxes"][number]
             seen.add(identity)
         evidence(box["coordinate_evidence"])
-        gender, age = box["gender"], box["age"]
-        if gender not in GENDERS.values() or age not in AGES.values():
-            raise ValueError("Each accepted box needs explicit standardized gender and age")
-        attributes = original.get("attributes")
-        association = box.get("association_evidence")
-        independent_item = "attribute_index" in box and box["attribute_index"] is None
-        if source_box is not None and "attributeIndex" in source_box and not independent_item:
-            source_index = index(source_box["attributeIndex"])
-            if not isinstance(attributes, list) or source_index >= len(attributes):
-                raise ValueError("API attributeIndex is outside the source identification items")
-            attribute_index = index(box.get("attribute_index", source_index))
-            if attribute_index != source_index:
-                raise ValueError("Reviewed attribute index disagrees with the API attributeIndex")
-            if association is None:
-                association = "finalIdentification.boxes[].attributeIndex"
-        else:
-            attribute_index = box["attribute_index"]
-        evidence(association)
-        if attribute_index is not None:
-            number = index(attribute_index)
-            if not isinstance(attributes, list) or number >= len(attributes):
-                raise ValueError("Reviewed attribute index is outside the source identification items")
-            item = attributes[number]
-            if GENDERS.get(item.get("gender")) != gender or AGES.get(item.get("age")) != age:
-                raise ValueError("Reviewed gender/age disagrees with the linked identification item")
-        code = class_ids[box["species"], gender, age]
-        registered_ids = registry[code].get("species_ids")
-        if registered_ids and species_id not in registered_ids:
-            raise ValueError("Approved species is outside the frozen class registration")
         pixels = box.get("xyxy")
         if pixels is None:
             pixels = box_pixels(source_box, box.get("coordinate_space"), (w, h), photo_geometry)
         x1, y1, x2, y2 = check_box(pixels, (w, h))
+        if training:
+            check_training_box(x2-x1, y2-y1, (w, h))
+        gender, age, attribute_index, association = reviewed_traits(box, source_box, original.get("attributes"))
+        code = class_ids[box["species"], gender, age]
+        registered_ids = registry[code].get("species_ids")
+        if registered_ids and species_id not in registered_ids:
+            raise ValueError("Approved species is outside the frozen class registration")
         resolved_boxes.append({
-            **box, "attribute_index": attribute_index, "association_evidence": association, "xyxy": (x1, y1, x2, y2),
+            **box, "gender": gender, "age": age, "attribute_index": attribute_index,
+            "association_evidence": association, "xyxy": (x1, y1, x2, y2),
         })
         labels.append((code, (x1+x2)/(2*w), (y1+y2)/(2*h), (x2-x1)/w, (y2-y1)/h))
     if seen != expected or (frame_id is None and species_seen != annotations.keys()):
@@ -620,7 +667,7 @@ def write_lossless_training_frame(source, target, display_size, stored_size):
 
 
 def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
-                     video_prefix=None, video_segments=None, video_timing_index=None):
+                     video_prefix=None, video_segments=None, video_timing_index=None, excluded=None):
     video_prefix = video_prefix or {}
     video_segments = video_segments or {}
     video_timing_index = video_timing_index or {}
@@ -654,7 +701,21 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
         if kind == "PHOTO":
             with Image.open(source) as original:
                 photo_geometry = (*original.size, original.getexif().get(274, 1))
-        rows = [reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry) for frame in frames]
+        rows = []
+        for frame in frames:
+            try:
+                rows.append(reviewed_boxes(frame, annotations, class_ids, registry, photo_geometry,
+                                           training=split == "train"))
+            except BoxGeometryError as error:
+                if split != "train" or excluded is None:
+                    raise
+                emit(excluded, {
+                    "origin": f"archive_{kind.lower()}", "resource_key": key,
+                    "frame_id": frame["frame_id"], "reason": error.reason, "detail": str(error),
+                })
+        if not rows:
+            continue
+        frames = [frame for _, frame in rows]
         saved = stage / "metadata/source-bundles" / relative.relative_to("raw/annotations")
         saved.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(bundle_path, saved)
@@ -681,7 +742,8 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                     verified_offsets = None
                     timing = video_timing_index.get((review["resource_id"], sha, review["bundle_sha256"], time_basis))
                     if timing is not None:
-                        video_timing["video_timing_receipt_sha256"], verified_offsets = timing
+                        video_timing["video_timing_receipt_sha256"], offsets = timing
+                        verified_offsets = {frame["frame_id"]: offsets[frame["frame_id"]] for frame in frames}
                     images, times = video_frames(source, frames, work, time_basis=time_basis,
                                                  verified_offsets=verified_offsets)
             else:
@@ -722,6 +784,28 @@ def legacy_samples(args, rows, reviewed_regression, excluded):
             cached_image(args.legacy_media_cache, sha) if args.legacy_media_cache is not None
             else local_child(args.legacy_root, Path(row["historical_split"]) / "images" / original.name)
         )
+        if split == "train" and row["rows"]:
+            if row.get("dimensions") and "orientation" in row:
+                w, h = row["dimensions"]
+                orientation = row["orientation"]
+            else:
+                with Image.open(source) as image:
+                    w, h = image.size
+                    orientation = image.getexif().get(274, 1)
+            if orientation in (5, 6, 7, 8):
+                w, h = h, w
+            try:
+                for _, x, y, width, height in row["rows"]:
+                    if not (
+                        -LEGACY_EDGE_TOLERANCE <= x-width/2 <= x+width/2 <= 1+LEGACY_EDGE_TOLERANCE
+                        and -LEGACY_EDGE_TOLERANCE <= y-height/2 <= y+height/2 <= 1+LEGACY_EDGE_TOLERANCE
+                    ):
+                        raise BoxGeometryError("Historical training box is outside its reference image")
+                    check_training_box(width*w, height*h, (w, h))
+            except BoxGeometryError as error:
+                emit(excluded, {"origin": "legacy", "source_media": str(original), "reason": error.reason,
+                               "detail": str(error)})
+                continue
         yield f"legacy_{sha}", split, "legacy", source, row["rows"], {
             "original_sha256": sha, "source_media": str(original),
             "group_id": json.dumps(row["camera_day_from_filename"]) if row["camera_day_from_filename"] else sha,
@@ -1003,16 +1087,16 @@ def freeze(args, stage):
     for split in SPLITS:
         (stage / "images" / split).mkdir(parents=True)
         (stage / "labels" / split).mkdir(parents=True)
-    new_samples = approved_archive(
-        args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix, video_segments=video_segments,
-        video_timing_index=video_timing_index,
-    )
     counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
     with (
         gzip.open(stage / "manifest.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as manifest,
         gzip.open(stage / "excluded.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as excluded,
     ):
         old_samples = legacy_samples(args, records(old_rows), old_approvals, excluded)
+        new_samples = approved_archive(
+            args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix,
+            video_segments=video_segments, video_timing_index=video_timing_index, excluded=excluded,
+        )
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
                         link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups,
@@ -1066,6 +1150,11 @@ def freeze(args, stage):
         "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "inputs": input_hashes,
         "split_sizes": {split: len(lists[split]) for split in SPLITS},
+        "train_box_policy": {
+            "input_size": TRAIN_IMAGE_SIZE, "min_short_side_px": MIN_TRAIN_BOX_SIDE,
+            "max_aspect_ratio": MAX_TRAIN_BOX_ASPECT, "legacy_normalized_edge_tolerance": LEGACY_EDGE_TOLERANCE,
+            "reject": "whole_sample",
+        },
         "train_sources": {name: counters["train"][name] for name in ("legacy", "archive_photo", "archive_video")},
         "split_sources": {split: counters[split] for split in SPLITS},
         "duplicates_skipped": counters["duplicate"],

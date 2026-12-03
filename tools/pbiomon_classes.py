@@ -23,6 +23,20 @@ AGES = {
 }
 
 
+def missing_trait(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def normalize_trait(value, categories):
+    if missing_trait(value):
+        return UNKNOWN
+    return categories.get(value.strip()) if isinstance(value, str) else None
+
+
+def identification_items_absent(items):
+    return items is None or items == []
+
+
 def class_key(row):
     return row["species"], row["gender"], row["age"]
 
@@ -84,7 +98,8 @@ def audit(archive, registry, alias_paths, output):
             species.update({"records": 1, kind: 1, "records_with_boxes": int(boxes > 0), "boxes": boxes})
             valid = Counter()
             for attribute in json.loads(annotation)["finalIdentification"].get("attributes") or []:
-                gender, age = GENDERS.get(attribute.get("gender")), AGES.get(attribute.get("age"))
+                gender = normalize_trait(attribute.get("gender"), GENDERS)
+                age = normalize_trait(attribute.get("age"), AGES)
                 if gender is None or age is None or status == "alias_conflict":
                     counts["traits_held_for_review"] += 1
                     continue
@@ -138,14 +153,16 @@ def extend(registry, approved, output):
     entries, old_keys, old_names = load_registry(registry)
     additions = defaultdict(set)
     for row in json.loads(approved.read_bytes()):
-        species, gender, age = class_key(row)
+        species = row["species"]
+        gender = normalize_trait(row.get("gender"), GENDERS)
+        age = normalize_trait(row.get("age"), AGES)
         species_id = row["species_id"]
         if (
             not isinstance(species, str) or not species or species != species.strip()
             or not isinstance(species_id, str) or not species_id
-            or gender not in GENDERS.values() or age not in AGES.values()
+            or gender is None or age is None
         ):
-            raise ValueError(f"Approved class has incomplete or non-canonical traits: {row}")
+            raise ValueError(f"Approved class has an invalid species or unsupported traits: {row}")
         if (species, gender, age) not in old_keys:
             additions[species, gender, age].add(species_id)
     for (species, gender, age), species_ids in sorted(additions.items()):

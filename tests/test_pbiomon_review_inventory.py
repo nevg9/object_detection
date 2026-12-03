@@ -20,6 +20,7 @@ class ReviewRequestTests(unittest.TestCase):
         attrs = photo["finalIdentification"]["attributes"]
         attrs[0].update(gender="无法区分", unsupported={"original": [None, "kept"]})
         attrs.append(attrs[0].copy())
+        attrs[1]["age"] = None
         photo["finalIdentification"]["boxes"].append(photo["finalIdentification"]["boxes"][0].copy())
         for box in photo["finalIdentification"]["boxes"]:
             box["attributeIndex"] = 1
@@ -84,6 +85,7 @@ class ReviewRequestTests(unittest.TestCase):
             self.assertNotIn("attributes", photo_request["source_annotations"][1])
             self.assertEqual([b["attributeIndex"] for b in photo_request["source_annotations"][0]["boxes"]], [1, 1])
             self.assertNotIn("box_to_attribute_link_review", photo_request["pending"])
+            self.assertNotIn("incomplete_age_or_gender", photo_request["pending"])
             self.assertIn("identification_items_missing", photo_request["pending"])
             self.assertEqual(photo_request["source_frames"][0]["source_box_refs"], [
                 {"species_id": "s1", "box_index": 0}, {"species_id": "s1", "box_index": 1},

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sqlite3
 
+from pbiomon_classes import AGES, GENDERS, identification_items_absent, normalize_trait
 from pbiomon_sync import annotation_bundle, digest as bundle_digest, resource_key
 
 
@@ -49,11 +50,18 @@ def photo_identities(db, stream, counts):
         })
 
 
-def box_links_present(boxes, attributes):
+def box_links_resolved(boxes, attributes):
+    if identification_items_absent(attributes):
+        return all("attributeIndex" not in box for box in boxes)
     if not isinstance(attributes, list):
         return False
     return all(type(link) is int and 0 <= link < len(attributes)
                for link in (box.get("attributeIndex") for box in boxes))
+
+
+def unsupported_traits(items):
+    return any(not isinstance(item, dict) or normalize_trait(item.get("age"), AGES) is None
+               or normalize_trait(item.get("gender"), GENDERS) is None for item in items)
 
 
 def annotation_reviews(db, stream, counts, value_counts):
@@ -94,17 +102,17 @@ def annotation_reviews(db, stream, counts, value_counts):
         else:
             if any(group.endswith((":UNKNOWN", ":UNSPECIFIED")) for group in source_units):
                 reasons.append("coordinate_contract_required")
-            if not box_links_present(boxes, attributes):
+            if not box_links_resolved(boxes, attributes):
                 if len(boxes) == 1 and len(attributes) == 1:
                     reasons.append("single_box_and_item_review")
                 else:
                     reasons.append("box_to_attribute_link_review")
             if kind == "VIDEO":
                 reasons.append("decoded_frame_and_geometry_review")
-        if attribute_status != "present":
+        if attribute_status != "present" and (not boxes or not box_links_resolved(boxes, attributes)):
             reasons.append("identification_items_" + attribute_status)
-        elif any(not item.get("age") or not item.get("gender") for item in attributes):
-            reasons.append("incomplete_age_or_gender")
+        elif unsupported_traits(attributes):
+            reasons.append("unsupported_age_or_gender")
         for item in attributes:
             for field in ("age", "gender"):
                 value_counts[field][json.dumps(item.get(field), ensure_ascii=False)] += 1
@@ -179,22 +187,21 @@ def review_requests(db, archive, stream, counts):
                 pending.add("source_annotation_identity_mismatch")
             final = raw["finalIdentification"]
             boxes = final["boxes"]
+            attributes = final.get("attributes")
             box_count += len(boxes)
             if boxes:
-                if not box_links_present(boxes, final.get("attributes")):
+                if not box_links_resolved(boxes, attributes):
                     pending.add("box_to_attribute_link_review")
                 if any(not box.get("coordinateUnit") or box["coordinateUnit"] == "UNKNOWN" for box in boxes):
                     pending.add("coordinate_contract_required")
             else:
                 pending.add("missing_boxes")
-            if "attributes" not in final:
-                pending.add("identification_items_missing")
-            elif final["attributes"] is None:
-                pending.add("identification_items_null")
-            elif not final["attributes"]:
-                pending.add("identification_items_empty")
-            elif any(not item.get("age") or not item.get("gender") for item in final["attributes"]):
-                pending.add("incomplete_age_or_gender")
+            if identification_items_absent(attributes):
+                if not boxes or not box_links_resolved(boxes, attributes):
+                    status = "missing" if "attributes" not in final else "null" if attributes is None else "empty"
+                    pending.add("identification_items_" + status)
+            elif unsupported_traits(attributes):
+                pending.add("unsupported_age_or_gender")
             source_annotations.append({
                 "species_id": row["species_id"], "species_name": row["species_name"],
                 "annotation_sha256": row["annotation_hash"], "source_page": row["source_page"],

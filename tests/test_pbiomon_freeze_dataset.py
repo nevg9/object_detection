@@ -15,13 +15,14 @@ from unittest import mock
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from pbiomon_classes import extend, load_registry
 from pbiomon_freeze_dataset import (
-    VIDEO_TIMING_REPORTS, add_samples, box_pixels, capture_link_groups, copy_verified_video_frames, freeze,
-    photo_identity_groups, reviewed_boxes,
+    VIDEO_TIMING_REPORTS, BoxGeometryError, add_samples, approved_archive, box_pixels, capture_link_groups,
+    check_training_box, copy_verified_video_frames, freeze, legacy_samples, photo_identity_groups, reviewed_boxes,
     validate_capture_splits, verified_prefix_index, verified_prefix_inputs, verified_segment_index,
     verified_segment_inputs, verified_video_timing, video_frames,
 )
-from pbiomon_sync import resource_key
+from pbiomon_sync import digest, resource_key
 from pbiomon_train import checksum
 
 
@@ -247,7 +248,37 @@ class NewAnnotationRulesTests(unittest.TestCase):
         self.assertEqual([box["attribute_index"] for box in resolved["boxes"]], [1, 0])
         self.assertEqual(resolved["boxes"][0]["association_evidence"], "finalIdentification.boxes[].attributeIndex")
 
-    def test_wrong_api_link_and_missing_source_age_fail_closed(self):
+    def test_missing_traits_keep_the_known_field_of_linked_small_classes(self):
+        frame, annotations, classes, registry = self.accepted_frame()
+        items = annotations["s"]["finalIdentification"]["attributes"]
+        del items[0]["gender"]
+        items[1]["age"] = "  "
+        for box in frame["boxes"]:
+            del box["gender"], box["age"]
+        classes = {("鹿", "雌性", "无法区分"): 0, ("鹿", "无法区分", "成体"): 1}
+        labels, resolved = reviewed_boxes(frame, annotations, classes, registry)
+        self.assertEqual([label[0] for label in labels], [0, 1])
+        self.assertEqual([(b["gender"], b["age"]) for b in resolved["boxes"]],
+                         [("雌性", "无法区分"), ("无法区分", "成体")])
+        self.assertEqual(items[1]["age"], "  ")
+
+    def test_absent_items_support_unknown_only_without_a_source_link(self):
+        frame, annotations, _, registry = self.accepted_frame()
+        final = annotations["s"]["finalIdentification"]
+        del final["attributes"]
+        for raw, reviewed in zip(final["boxes"], frame["boxes"]):
+            del raw["attributeIndex"]
+            del reviewed["gender"], reviewed["age"]
+        classes = {("鹿", "无法区分", "无法区分"): 0}
+        labels, resolved = reviewed_boxes(frame, annotations, classes, registry)
+        self.assertEqual([row[0] for row in labels], [0, 0])
+        self.assertIsNone(resolved["boxes"][0]["attribute_index"])
+        self.assertEqual(resolved["boxes"][0]["association_evidence"], "source_has_no_identification_items")
+        final["attributes"] = [{"gender": "雌"}]
+        with self.assertRaisesRegex(ValueError, "Missing reviewed attribute index"):
+            reviewed_boxes(frame, annotations, classes, registry)
+
+    def test_wrong_api_link_and_conflicting_reviewed_age_fail_closed(self):
         frame, annotations, classes, registry = self.accepted_frame()
         final = annotations["s"]["finalIdentification"]
         frame["boxes"][0]["attribute_index"] = 0
@@ -264,6 +295,21 @@ class NewAnnotationRulesTests(unittest.TestCase):
         _, resolved = reviewed_boxes(frame, annotations, classes, registry)
         self.assertIsNone(resolved["boxes"][0]["attribute_index"])
 
+    def test_extend_registers_missing_traits_without_renumbering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, reviews, new = (root / n for n in ("old.json", "reviews.json", "new.json"))
+            entries = [{"id": 0, "name": "鹿", "species": "鹿", "gender": "无法区分", "age": "无法区分"}]
+            old.write_text(json.dumps(entries))
+            reviews.write_text(json.dumps([
+                {"species": "鹿", "species_id": "s", "gender": None, "age": ""},
+                {"species": "鹿", "species_id": "s", "age": "成年"},
+            ]))
+            extend(old, reviews, new)
+            rows, keys, _ = load_registry(new)
+            self.assertEqual(rows[:1], entries)
+            self.assertEqual(keys["鹿", "无法区分", "成体"], 1)
+
     def test_video_box_membership_uses_frame_id_without_source_time(self):
         frame, annotations, classes, registry = self.accepted_frame()
         del frame["ts_ms"]
@@ -275,6 +321,74 @@ class NewAnnotationRulesTests(unittest.TestCase):
         frame["frame_id"] = 31
         with self.assertRaisesRegex(ValueError, "off-frame source box"):
             reviewed_boxes(frame, annotations, classes, registry)
+
+
+class TrainingBoxPolicyTests(unittest.TestCase):
+    def test_thresholds_use_resized_pixel_dimensions(self):
+        check_training_box(8, 160, (1280, 720))
+        for sides, reason in (((7.9, 20), "box_too_small"), ((8, 161), "box_aspect_ratio"),
+                              ((0, 20), "invalid_box_geometry")):
+            with self.subTest(sides=sides), self.assertRaises(BoxGeometryError) as caught:
+                check_training_box(*sides, (1280, 720))
+            self.assertEqual(caught.exception.reason, reason)
+
+    def test_historical_sample_with_out_of_bounds_box_is_excluded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            row = {"image": "clip.jpg", "sha256": "a" * 64, "historical_split": "train",
+                   "decision": "training_candidate", "camera_day_from_filename": None,
+                   "dimensions": [640, 480], "orientation": 1,
+                   "rows": [[0, 0.5, 0.5, 0.1, 0.1], [0, 0.01, 0.5, 0.1, 0.1]]}
+            excluded = io.StringIO()
+            args = SimpleNamespace(legacy_root=root, legacy_media_cache=None)
+            self.assertEqual(list(legacy_samples(args, [row], {}, excluded)), [])
+            self.assertEqual(json.loads(excluded.getvalue())["reason"], "invalid_box_geometry")
+
+    def test_anomalous_box_excludes_whole_frame_before_extracting_video(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "clip.mp4"
+            source.write_bytes(b"reviewed source")
+            bundle = {"file": {"path": "clip.mp4"}}
+            bundle_path = root / "bundle.json"
+            bundle_path.write_text(json.dumps(bundle))
+            key = resource_key("VIDEO", "clip")
+            sha, revision = checksum(source), digest(bundle)
+            annotations = {"s": {"finalIdentification": {
+                "boxes": [{"frameId": n, "attributeIndex": 0} for n in (0, 1, 1)],
+                "attributes": [{"gender": "雌", "age": None}],
+            }}}
+            review_boxes = [
+                {"species_id": "s", "species": "鹿", "box_index": i, "coordinate_evidence": "reviewed",
+                 "xyxy": coords}
+                for i, coords in enumerate(((10, 10, 50, 50), (10, 10, 50, 50), (10, 10, 13, 15)))
+            ]
+            frames = [{"frame_id": n, "display_size": [640, 360], "complete": True,
+                       "review_evidence": "reviewed", "boxes": boxes}
+                      for n, boxes in enumerate((review_boxes[:1], review_boxes[1:]))]
+            review = {"type": "VIDEO", "resource_id": "clip", "media_sha256": sha, "bundle_sha256": revision,
+                      "split": "train", "group_id": "clip", "frames": frames}
+            excluded = io.StringIO()
+
+            def decode(path, chosen, work, *, time_basis, verified_offsets):
+                self.assertEqual([frame["frame_id"] for frame in chosen], [0])
+                self.assertEqual(verified_offsets, {0: "0"})
+                jpeg = work / "frame.jpg"
+                Image.new("RGB", (640, 360)).save(jpeg)
+                return {0: jpeg}, {0: "0"}
+
+            archive_source = (key, Path("raw/annotations/bundle.json"), bundle_path, source, bundle, annotations, {})
+            timing = {("clip", sha, revision, "first_decoded_frame"): ("timing", {0: "0", 1: "33"})}
+            with (mock.patch("pbiomon_freeze_dataset.version", return_value=archive_source),
+                  mock.patch("pbiomon_freeze_dataset.video_frames", side_effect=decode)):
+                samples = list(approved_archive(
+                    SimpleNamespace(archive=root), [review], root, [{"species_ids": ["s"]}],
+                    {("鹿", "雌性", "无法区分"): 0}, {}, video_timing_index=timing, excluded=excluded,
+                ))
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0][5]["reviewed_frame"]["boxes"][0]["age"], "无法区分")
+            rejection = json.loads(excluded.getvalue())
+            self.assertEqual((rejection["frame_id"], rejection["reason"]), (1, "box_too_small"))
 
 
 class VideoTimingTests(unittest.TestCase):
