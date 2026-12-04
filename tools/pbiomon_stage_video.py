@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,11 +16,40 @@ from pbiomon_legacy_partitions import emit, records
 from pbiomon_train import check_file, checksum, write_json
 
 
-def export(archive, approvals, stage, heldout_only=False):
+def source_recoveries(root):
+    """Read authenticated recovered JPEG references from the same picture review plan."""
+    if root is None:
+        return {}, None
+    receipt = root / "receipt.json"
+    seal = json.loads(receipt.read_bytes())
+    if seal["status"] != "whole_archive_review_prepared":
+        raise ValueError("A sealed source review plan is required to reuse recovered frames")
+    recovered = {}
+    for shard in range(seal["shards"]):
+        name = f"plan/{shard:02x}.jsonl.gz"
+        for row in records(check_file(root / name, seal["files"][name])):
+            if row["type"] != "VIDEO":
+                continue
+            for frame in row["frames"]:
+                path = frame.get("recovered_jpeg")
+                if not path:
+                    continue
+                key = row["media_sha256"], index(frame["frame_id"])
+                item = (Path(path), frame["recovered_jpeg_sha256"], tuple(frame["display_size"]))
+                earlier = recovered.setdefault(key, item)
+                if earlier[1:] != item[1:]:
+                    raise ValueError("Source review records disagree on the recovered frame bytes or geometry")
+    return recovered, checksum(receipt)
+
+
+def export(archive, approvals, stage, heldout_only=False, *, source_review=None):
     approvals_sha = checksum(approvals)
+    recovered, source_review_sha = source_recoveries(source_review)
     manifest = stage / "frame-index.jsonl.gz"
     seen = set()
     count = 0
+    last_progress = 0
+    reused = 0
     with gzip.open(manifest, "xt", encoding="utf-8", compresslevel=1) as stream:
         for review in records(approvals, compressed=approvals.suffix == ".gz"):
             if review["type"] != "VIDEO" or (heldout_only and review["split"] == "train"):
@@ -35,7 +65,27 @@ def export(archive, approvals, stage, heldout_only=False):
             check_file(source, review["media_sha256"])
             basis = review.get("video_time_basis", "first_decoded_frame")
             with tempfile.TemporaryDirectory(dir=stage) as temporary:
-                images, times = video_frames(source, frames, Path(temporary), time_basis=basis)
+                work = Path(temporary)
+                missing = []
+                images, times, references = {}, {}, {}
+                for frame in frames:
+                    n = frame["frame_id"]
+                    proof = recovered.get((review["media_sha256"], n))
+                    if proof is None:
+                        missing.append(frame)
+                        continue
+                    path, sha, display_size = proof
+                    if display_size != tuple(frame["display_size"]):
+                        raise ValueError(f"Recovery geometry changed at {key} frame {n}")
+                    jpeg = work / f"recovered-{n:08d}.jpg"
+                    shutil.copyfile(path, jpeg)
+                    check_file(jpeg, sha)
+                    images[n], times[n], references[n] = jpeg, None, sha
+                    reused += 1
+                if missing:
+                    decoded, offsets = video_frames(source, missing, work, time_basis=basis)
+                    images.update(decoded)
+                    times.update(offsets)
                 for frame in frames:
                     n = frame["frame_id"]
                     relative = Path("frames") / key[:2] / key / f"{n:08d}.jpg"
@@ -47,19 +97,27 @@ def export(archive, approvals, stage, heldout_only=False):
                                 or image.getexif().get(274, 1) not in (0, 1)):
                             raise ValueError(f"Staged JPEG disagrees with approved frame: {key} frame {n}")
                         image.load()
-                    emit(stream, {
+                    record = {
                         "resource_id": review["resource_id"], "media_sha256": review["media_sha256"],
                         "bundle_sha256": review["bundle_sha256"], "frame_id": n, "display_size": frame["display_size"],
                         "decoded_timestamp_ms": times[n], "jpeg_path": str(relative), "jpeg_sha256": checksum(target),
-                    })
+                    }
+                    if n in references:
+                        record["recovered_jpeg_sha256"] = references[n]
+                    emit(stream, record)
                     count += 1
             after = source.stat()
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
                 raise ValueError(f"Original video changed during staging: {key}")
+            if count - last_progress >= 1000:
+                write_json(stage / "progress.json", {"status": "staging_video_frames", "frames_written": count,
+                                                    "source_videos_seen": len(seen), "verified_frames_reused": reused})
+                last_progress = count
     check_file(approvals, approvals_sha)
     write_json(stage / "receipt.json", {
         "status": "archive_video_frames_staged", "archive_reviews_sha256": approvals_sha,
         "source_video_count": len(seen), "frame_count": count, "files": {manifest.name: checksum(manifest)},
+        "source_review_receipt_sha256": source_review_sha, "verified_frames_reused": reused,
     })
 
 
@@ -70,6 +128,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--heldout-only", action="store_true",
                         help="Stage evaluation frames when training uses separately prepared media")
+    parser.add_argument("--source-review", type=Path,
+                        help="Reuse verified recovered JPEGs from the source picture review plan")
     args = parser.parse_args()
     archive, output = args.archive.resolve(), args.out.resolve()
     if output == archive or archive in output.parents:
@@ -80,7 +140,7 @@ def main():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temporary:
         stage = Path(temporary)
-        export(archive, args.accepted.resolve(), stage, heldout_only=args.heldout_only)
+        export(archive, args.accepted.resolve(), stage, heldout_only=args.heldout_only, source_review=args.source_review)
         stage.rename(output)
 
 

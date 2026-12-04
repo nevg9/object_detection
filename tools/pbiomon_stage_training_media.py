@@ -113,11 +113,15 @@ def export(args, output):
             return media_rows(args.archive, output, row, recovered)
 
         count = 0
+        last_progress = 0
         while batch := list(islice(review, args.workers)):
             for rows in pool.map(pack, batch):
                 for row in rows:
                     emit(stream, row)
                     count += 1
+            if count - last_progress >= 1000:
+                write_json(output / "progress.json", {"status": "preparing_training_media", "samples_written": count})
+                last_progress = count
     check_file(args.accepted, approved_sha)
     write_json(output / "receipt.json", {
         "status": "archive_training_media_staged",

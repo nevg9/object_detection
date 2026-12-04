@@ -493,6 +493,7 @@ A 组在 3 个检测层核对了原 1,167 类的分类权重与偏置。三组�
 - 分配器先覆盖可测试的小类，再根据各类样本量补充测试组并接近目标总量。保留组的尺寸、历史曝光和稀有类约束造成的比例缺口写进分配回执。正式冻结再次校验三个及以下样本的小类在测试中为零，同时要求测试涉及的小类有训练样本。
 - `tools/pbiomon_review_media.py --saved-heldout-views` 回放已封存的站点留出审核图，逐片验证来源、摘要及帧引用。原训练域审核与复用审核共同覆盖源候选。`tools/pbiomon_collect_full_review.py --small-class-train-test --reassigned-review "$reassigned_review"` 整理两套通过相同验收规则的结果并按小类分组分配。保留每个框的原始物种、关联属性和坐标复核证据。
 - `tools/pbiomon_freeze_dataset.py --small-class-train-test` 生成 `train.txt` 和 `test.txt`。YOLO 的 `data.yaml` 中 `val` 与 `test` 均指向同一个 `test.txt`。三组跑固定轮数，关闭常规逐轮验证，正式对照使用各组的 `last.pt` 在共同测试集上评估。
+- 测试帧生成使用 `pbiomon_stage_video.py --heldout-only --source-review "$source_review"`。若画面已由清晰前缀或有效片段恢复，按原件摘要及 `frameId` 复用对应原尺寸 JPEG，并复验画面尺寸与文件摘要。训练和测试素材生成过程每约 1,000 张更新一次进度。
 
 ### 冻结后的执行入口
 
