@@ -14,7 +14,7 @@ def small_classes(frame):
     return {(box["species"], box["gender"], box["age"]) for box in frame["boxes"]}
 
 
-def choose_test_groups(groups, historical_class_images, historical_images, blocked=()):
+def choose_test_groups(groups, historical_class_images, historical_images, blocked=(), *, cohorts=None, cohort_budgets=None):
     """Aim for a 90/10 image split while covering testable classes and preserving groups."""
     blocked = set(blocked)
     totals = Counter(historical_class_images)
@@ -29,6 +29,9 @@ def choose_test_groups(groups, historical_class_images, historical_images, block
             by_class[name].append(key)
     targets = {name: max(1, (totals[name] + 5) // 10) for name in by_class}
     budget = (historical_images + sum(group.images for group in groups.values())) // 10
+    cohort_sizes = Counter()
+    if cohort_budgets is not None and (cohorts is None or sum(cohort_budgets.values()) != budget):
+        raise ValueError("Source quotas must cover the same test budget")
     order = sorted(targets, key=lambda name: (len(by_class[name]), totals[name], name))
     selected = set()
     tested = Counter()
@@ -39,10 +42,16 @@ def choose_test_groups(groups, historical_class_images, historical_images, block
         group = groups[key]
         if key in selected or used + group.images > budget:
             return False
+        if cohort_budgets is not None:
+            cohort = cohorts[key]
+            if cohort_sizes[cohort] + group.images > cohort_budgets[cohort]:
+                return False
         if any(tested[name] + count >= totals[name] for name, count in group.class_images.items()):
             return False
         selected.add(key)
         used += group.images
+        if cohort_budgets is not None:
+            cohort_sizes[cohort] += group.images
         tested.update(group.class_images)
         return True
 
@@ -63,7 +72,7 @@ def choose_test_groups(groups, historical_class_images, historical_images, block
             break
         reserve(key)
 
-    return selected, {
+    report = {
         "capture_groups": len(groups), "reserved_capture_groups": len(selected),
         "train_exposure_blocked_groups": len(blocked), "groups_with_training_only_classes": len(limited_groups),
         "training_only_classes_up_to_three_images": len(training_only), "target_test_images": budget,
@@ -72,6 +81,10 @@ def choose_test_groups(groups, historical_class_images, historical_images, block
         "class_counts": [{"class": name, "total": totals[name], "test_target": targets.get(name, 0),
                           "test": tested[name], "train": totals[name]-tested[name]} for name in sorted(totals)],
     }
+    if cohort_budgets is not None:
+        report["test_target_by_source"] = cohort_budgets
+        report["test_images_by_source"] = {name: cohort_sizes[name] for name in cohort_budgets}
+    return selected, report
 
 
 def identities(sha, capture, displays):

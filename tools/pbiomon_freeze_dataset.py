@@ -873,7 +873,8 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                 raise ValueError(f"Archive media changed during export: {source.name}")
 
 
-def legacy_samples(args, rows, reviewed_regression, excluded):
+def legacy_samples(args, rows, reviewed_regression, excluded, legacy_holdout=None):
+    held = {} if legacy_holdout is None else legacy_holdout
     for row in rows:
         decision, sha = row["decision"], row["sha256"]
         if decision not in ("training_candidate", "regression_candidate"):
@@ -883,14 +884,20 @@ def legacy_samples(args, rows, reviewed_regression, excluded):
             emit(excluded, {"origin": "legacy", "source_media": row["image"], "reason": "regression_review_pending"})
             continue
         split, exposure = ("train", None) if decision == "training_candidate" else reviewed_regression.pop(sha)
+        group_id = json.dumps(row["camera_day_from_filename"]) if row["camera_day_from_filename"] else sha
+        selected = held.pop(sha, None)
         if getattr(args, "small_class_train_test", False):
             split, exposure = "train", None
+        if selected is not None:
+            if decision != "training_candidate" or group_id != selected["legacy_group_id"]:
+                raise ValueError("The historical holdout sample no longer matches its approved group")
+            split, exposure = "test", evidence(selected["exposure_evidence"])
         original = Path(row["image"])
         source = (
             cached_image(args.legacy_media_cache, sha) if args.legacy_media_cache is not None
             else local_child(args.legacy_root, Path(row["historical_split"]) / "images" / original.name)
         )
-        if split == "train" and row["rows"]:
+        if (split == "train" or selected is not None) and row["rows"]:
             if row.get("dimensions") and "orientation" in row:
                 w, h = row["dimensions"]
                 orientation = row["orientation"]
@@ -909,17 +916,21 @@ def legacy_samples(args, rows, reviewed_regression, excluded):
                         raise BoxGeometryError("Historical training box is outside its reference image")
                     check_training_box(width*w, height*h, (w, h))
             except BoxGeometryError as error:
+                if selected is not None:
+                    raise ValueError(f"Historical holdout image has a box outside the accepted policy: {sha}") from error
                 emit(excluded, {"origin": "legacy", "source_media": str(original), "reason": error.reason,
                                "detail": str(error)})
                 continue
         yield f"legacy_{sha}", split, "legacy", source, row["rows"], {
             "original_sha256": sha, "source_media": str(original),
-            "group_id": json.dumps(row["camera_day_from_filename"]) if row["camera_day_from_filename"] else sha,
+            "group_id": group_id,
             "source_label_sha256": row.get("source_label_sha256"), "background_source": row.get("background_source"),
             "exposure_evidence": exposure,
         }
     if reviewed_regression:
         raise ValueError(f"{len(reviewed_regression)} reviewed legacy test samples are missing from the candidates")
+    if held:
+        raise ValueError(f"{len(held)} historical holdout samples are missing from the candidates")
 
 
 def register(groups, key, split):
@@ -1130,6 +1141,13 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
 def freeze(args, stage):
     small_class = getattr(args, "small_class_train_test", False)
     splits = ("train", "test") if small_class else SPLITS
+    holdout_path = getattr(args, "legacy_holdout", None)
+    holdout_evidence = {}
+    if holdout_path is not None:
+        if not small_class:
+            raise ValueError("Historical holdout assignments require the two-split policy")
+        holdout_evidence = {"legacy_holdout_assignments": holdout_path,
+                            "mixed_archive_collection_receipt": args.accepted.parent / "receipt.json"}
     legacy_receipt = args.legacy_partitions / "receipt.json"
     inputs = {
         "archive_reviews": args.accepted, "legacy_partitions": legacy_receipt,
@@ -1166,7 +1184,26 @@ def freeze(args, stage):
     } if prepared_root is not None else {})
     media_evidence_inputs = {**prefix_inputs, **segment_inputs, **staged_inputs, **prepared_evidence}
     inputs.update(media_evidence_inputs)
+    inputs.update(holdout_evidence)
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
+    legacy_holdout = None
+    mixed_count = 0
+    if holdout_evidence:
+        collection = json.loads(holdout_evidence["mixed_archive_collection_receipt"].read_bytes())
+        if (collection["split_policy"] != "mixed_legacy_archive_train_test"
+                or collection["files"][args.accepted.name] != input_hashes["archive_reviews"]
+                or collection["legacy_holdout_sha256"] != input_hashes["legacy_holdout_assignments"]):
+            raise ValueError("Historical holdout assignment and archive approval set do not match")
+        mixed_count = collection["legacy_test_images"]
+        legacy_holdout = {}
+        for row in records(holdout_path, compressed=holdout_path.suffix == ".gz"):
+            sha = media_key(row["sha256"])
+            evidence(row["legacy_group_id"])
+            if sha in legacy_holdout:
+                raise ValueError("Historical holdout lists the same image twice")
+            legacy_holdout[sha] = row
+        if not mixed_count or mixed_count != len(legacy_holdout):
+            raise ValueError("Historical holdout count differs from its collection receipt")
     verified_legacy = None
     if legacy_evidence:
         verified_legacy = load_verified_cache(
@@ -1246,7 +1283,7 @@ def freeze(args, stage):
         gzip.open(stage / "manifest.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as manifest,
         gzip.open(stage / "excluded.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as excluded,
     ):
-        old_samples = legacy_samples(args, records(old_rows), old_approvals, excluded)
+        old_samples = legacy_samples(args, records(old_rows), old_approvals, excluded, legacy_holdout)
         new_samples = approved_archive(
             args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix,
             video_segments=video_segments, video_timing_index=video_timing_index, staged_video=staged_video,
@@ -1259,6 +1296,8 @@ def freeze(args, stage):
                         verified_legacy=verified_legacy)
     if not counters["train"]["legacy"] or (not small_class and not lists["test-legacy"]):
         raise ValueError("The approved historic data needs training and regression samples")
+    if holdout_evidence and counters["test"]["legacy"] != mixed_count:
+        raise ValueError("Frozen historical holdout count differs from its approved partition")
     if not (counters["train"]["archive_photo"] + counters["train"]["archive_video"]) or not lists["test-archive"]:
         raise ValueError("The approved archive needs distinct training and independent test samples")
     if not small_class and not lists["val"]:
@@ -1286,7 +1325,7 @@ def freeze(args, stage):
         "data.yaml", "classes.json", "manifest.jsonl.gz", "excluded.jsonl.gz", "class-counts.json",
         *sample_lists.values(), "test-archive.txt",
     )
-    if not small_class:
+    if not small_class or holdout_evidence:
         artifacts += ("test-legacy.txt",)
     if capture_links is not None:
         name = "metadata/reviewed-capture-links.jsonl" + (".gz" if capture_links.suffix == ".gz" else "")
@@ -1302,7 +1341,7 @@ def freeze(args, stage):
             shutil.copyfile(inputs[key], stage / name)
             check_file(stage / name, input_hashes[key])
             artifacts += (name,)
-    for key, path in {**media_evidence_inputs, **legacy_evidence}.items():
+    for key, path in {**media_evidence_inputs, **legacy_evidence, **holdout_evidence}.items():
         name = f"metadata/{key}{''.join(path.suffixes)}"
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, stage / name)
@@ -1327,6 +1366,9 @@ def freeze(args, stage):
         receipt["split_policy"] = "small_class_train_test"
         receipt["test_fraction_target"] = 0.10
         receipt["training_only_class_max_images"] = 3
+    if holdout_evidence:
+        receipt["test_sources"] = {"legacy": mixed_count, "archive": len(lists["test-archive"])}
+        receipt["legacy_test_historical_training_exposure"] = True
     if counters["compact_training_video"]["frames"]:
         receipt["compact_training_video"] = {
             "frames": counters["compact_training_video"]["frames"],
@@ -1357,6 +1399,7 @@ def main():
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
     parser.add_argument("--small-class-train-test", action="store_true",
                         help="Freeze an approved train/test split with the test manifest shared by YOLO val")
+    parser.add_argument("--legacy-holdout", type=Path, help="Verified retrospective historical test assignment")
     legacy = parser.add_mutually_exclusive_group(required=True)
     legacy.add_argument("--legacy-root", type=Path)
     legacy.add_argument("--legacy-media-cache", type=Path)

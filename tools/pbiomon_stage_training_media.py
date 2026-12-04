@@ -3,20 +3,24 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import gzip
 from itertools import islice
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 import cv2
 
 from pbiomon_freeze_dataset import (
-    training_frame_size, training_photo, version, write_lossless_training_frame,
+    prepared_training_index, training_frame_size, training_photo, version, write_lossless_training_frame,
     verified_prefix_index, verified_prefix_inputs, verified_segment_index, verified_segment_inputs,
 )
 from pbiomon_legacy_partitions import emit, records
+from pbiomon_sync import resource_key
 from pbiomon_train import check_file, checksum, compact_training_video_settings, write_json
 
 
@@ -100,9 +104,53 @@ def media_rows(archive, stage, approval, recovered):
         return rows
 
 
+def prepared_inputs(roots):
+    combined = {}
+    for root in roots:
+        seal = root / "receipt.json"
+        original = json.loads(seal.read_bytes())["archive_reviews_sha256"]
+        indexed = prepared_training_index(seal, root / "training-media.jsonl.gz", original)
+        for identity, record in indexed.items():
+            previous = combined.setdefault(identity, record)
+            if previous["sha256"] != record["sha256"] or previous["reference_jpeg_sha256"] != record["reference_jpeg_sha256"]:
+                raise ValueError("Reusable training packs disagree about a source frame")
+    return combined
+
+
+def reuse_media_rows(stage, approval, prepared):
+    key = resource_key(approval["type"], approval["resource_id"])
+    frames = approval["frames"]
+    inputs = [prepared.get((key, approval["bundle_sha256"], approval["media_sha256"], f["frame_id"])) for f in frames]
+    if not inputs or any(item is None for item in inputs):
+        return None
+    rows = []
+    for frame, item in zip(frames, inputs):
+        if item["display_size"] != tuple(frame["display_size"]):
+            raise ValueError("Reusable training dimensions differ from the current review")
+        n = frame["frame_id"]
+        relative = Path("media") / key[:2] / key / ("photo.webp" if n is None else f"{n:08d}.webp")
+        target = stage / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = check_file(item["path"], item["sha256"])
+        try:
+            os.link(source, target, follow_symlinks=False)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            shutil.copyfile(source, target, follow_symlinks=False)
+            check_file(target, item["sha256"])
+        rows.append({"type": approval["type"], "resource_id": approval["resource_id"],
+                     "media_sha256": approval["media_sha256"], "bundle_sha256": approval["bundle_sha256"],
+                     "frame_id": n, "display_size": item["display_size"], "stored_size": item["stored_size"],
+                     "webp_path": str(relative), "webp_sha256": item["sha256"],
+                     "reference_jpeg_sha256": item["reference_jpeg_sha256"]})
+    return rows
+
+
 def export(args, output):
     approved_sha = checksum(args.accepted)
     recovered = recovery_images(args)
+    prepared = prepared_inputs(getattr(args, "reuse_prepared", []))
     index = output / "training-media.jsonl.gz"
     cv2.setNumThreads(1)
     review = (r for r in records(args.accepted, compressed=args.accepted.suffix == ".gz") if r["split"] == "train")
@@ -110,22 +158,32 @@ def export(args, output):
         index, "wt", encoding="utf-8", compresslevel=1,
     ) as stream:
         def pack(row):
-            return media_rows(args.archive, output, row, recovered)
+            reused = reuse_media_rows(output, row, prepared) if prepared else None
+            if reused is not None:
+                return True, reused
+            if getattr(args, "reuse_only", False):
+                raise ValueError(f"No verified prepared training frames for resource {row['resource_id']}")
+            return False, media_rows(args.archive, output, row, recovered)
 
         count = 0
+        reused_count = 0
         last_progress = 0
         while batch := list(islice(review, args.workers)):
-            for rows in pool.map(pack, batch):
+            for reused, rows in pool.map(pack, batch):
                 for row in rows:
                     emit(stream, row)
                     count += 1
+                if reused:
+                    reused_count += len(rows)
             if count - last_progress >= 1000:
-                write_json(output / "progress.json", {"status": "preparing_training_media", "samples_written": count})
+                write_json(output / "progress.json", {"status": "preparing_training_media", "samples_written": count,
+                                                     "samples_reused": reused_count})
                 last_progress = count
     check_file(args.accepted, approved_sha)
     write_json(output / "receipt.json", {
         "status": "archive_training_media_staged",
         "archive_reviews_sha256": approved_sha, "sample_count": count,
+        "sample_count_reused": reused_count,
         "settings": compact_training_video_settings(), "files": {index.name: checksum(index)},
     })
 
@@ -136,6 +194,9 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--prefix", type=Path, action="append", default=[])
     parser.add_argument("--segment", type=Path, action="append", default=[])
+    parser.add_argument("--reuse-prepared", type=Path, action="append", default=[],
+                        help="Reuse sealed, loader-equivalent images with the same original, annotation and frame")
+    parser.add_argument("--reuse-only", action="store_true", help="Require all training images to be staged already")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     args.archive, args.out = args.archive.resolve(), args.out.resolve()
