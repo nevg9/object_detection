@@ -1,7 +1,10 @@
 """Checks for full-archive frame identity, spatial hypotheses and split boundaries."""
 
 import gzip
+import base64
+import io
 import json
+from collections import Counter
 from pathlib import Path
 import sys
 import tempfile
@@ -15,13 +18,82 @@ from pbiomon_full_review import prepare_resource, projections
 from pbiomon_classes import extend
 from pbiomon_collect_full_review import collect
 from pbiomon_legacy_partitions import emit
-from pbiomon_review_media import review_plan
+from pbiomon_review_media import replay_heldout_views, review_plan
 from pbiomon_review_models import matched
+from pbiomon_small_class_split import Group, choose_test_groups, partition
 from pbiomon_sync import resource_key
 from pbiomon_train import checksum, write_json
 
 
 class FullReviewTests(unittest.TestCase):
+    def test_replay_uses_the_sealed_preview_bytes_and_counts_unavailable_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            view = root / "saved/00"
+            view.mkdir(parents=True)
+            splits = root / "splits.json"
+            write_json(splits, {"test": ["station"]})
+            source = root / "receipt.json"
+            write_json(source, {"status": "whole_archive_review_prepared", "files": {"plan/00.jsonl.gz": "f" * 64}})
+            image = view / "picture.jpg"
+            image.write_bytes(b"known source preview")
+            index = view / "independent-review.jsonl.gz"
+            with gzip.open(index, "wt", encoding="utf-8") as stream:
+                emit(stream, {"type": "VIDEO", "view_path": image.name, "photo_identity": None, "frame_id": 7,
+                              "view_sha256": checksum(image), "view_size": [640, 480], "gray16": "00" * 256,
+                              "status": "independent_review_needed", "split": "test"})
+                emit(stream, {"type": "unavailable_view", "reason": "unreadable", "frame_id": 9})
+            write_json(view / "receipt.json", {
+                "status": "independent_review_views_prepared", "counts": {"accounted_refs": 2},
+                "files": {index.name: checksum(index)}, "input": {"type": "header", "partition_scope": "heldout",
+                    "shard": 0, "review_receipt_sha256": checksum(source), "split_plan_sha256": checksum(splits),
+                    "review_shard_sha256": "f" * 64, "candidate_refs": 2},
+            })
+            args = SimpleNamespace(review=root, saved_heldout_views=view.parent, splits=splits, shard=0, work=root)
+            result = io.StringIO()
+            replay_heldout_views(args, result)
+            header, cached, missing, end = map(json.loads, result.getvalue().splitlines())
+            self.assertEqual(header["partition_scope"], "training")
+            self.assertEqual(base64.b64decode(cached["jpeg"]), image.read_bytes())
+            self.assertEqual(cached["references"], [{"type": "VIDEO", "frame_id": 7, "split": "train"}])
+            self.assertEqual(missing["frame_id"], 9)
+            self.assertEqual(end["counts"]["accounted_refs"], 2)
+            image.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Saved preview bytes changed"):
+                replay_heldout_views(args, io.StringIO())
+
+    def test_small_class_selector_keeps_all_three_images_and_their_group_in_train(self):
+        groups = {
+            "large": Group(30, Counter(fox=30)), "small": Group(2, Counter(fox=2)),
+            "three": Group(3, Counter(fox=3, fawn=3)),
+        }
+        chosen, report = choose_test_groups(groups, {}, 1000)
+        self.assertEqual(chosen, {"large", "small"})
+        self.assertEqual(report["training_only_classes_up_to_three_images"], 1)
+        by_class = {row["class"]: row for row in report["class_counts"]}
+        self.assertEqual(by_class["fawn"], {"class": "fawn", "total": 3, "test_target": 0, "test": 0, "train": 3})
+
+    def test_small_class_selector_holds_an_exposed_connected_capture_group_out_of_test(self):
+        fox = ("fox", "无法区分", "成体")
+        frame = {"boxes": [{"species": fox[0], "gender": fox[1], "age": fox[2]}]}
+        entries = {"photo": {"media_sha256": "old-photo", "group_id": "a"},
+                   "clip": {"media_sha256": "linked-video", "group_id": "b"},
+                   "fresh": {"media_sha256": "new-photo", "group_id": "c"}}
+        names, chosen, report = partition(entries, {key: {None: frame} for key in entries},
+                                          {"old-photo": "linked-capture", "linked-video": "linked-capture"}, {},
+                                          {"old-photo"}, {fox: 10}, 1000, {}, set())
+        self.assertEqual(chosen, {names["fresh"]})
+        self.assertEqual(names["photo"], names["clip"])
+        self.assertEqual(report["train_exposure_blocked_groups"], 1)
+
+    def test_small_class_selector_reaches_ten_percent_across_many_available_groups(self):
+        groups = {f"original-{i:03d}": Group(1, Counter(fox=1) if i < 50 else Counter(goat=1))
+                  for i in range(100)}
+        chosen, report = choose_test_groups(groups, {}, 0)
+        self.assertEqual(len(chosen), 10)
+        self.assertEqual(report["test_image_shortfall"], 0)
+        self.assertEqual([row["test"] for row in report["class_counts"]], [5, 5])
+
     def test_photo_has_both_plausible_raw_and_canvas_positions(self):
         raw = {"left": 100, "top": 90, "width": 50, "height": 30, "isAI": False}
         options = projections(raw, "PHOTO", (1600, 900), (1600, 900, 1), 10000)

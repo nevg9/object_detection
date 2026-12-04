@@ -230,6 +230,52 @@ def review_media(args, pipe, keep_independent=False):
     return header, counts
 
 
+def replay_heldout_views(args, pipe):
+    """Reuse source-verified previews as candidates for training quality checks."""
+    source_receipt = args.review / "receipt.json"
+    source = json.loads(source_receipt.read_bytes())
+    if source["status"] != "whole_archive_review_prepared":
+        raise ValueError("The source review is not sealed")
+    shard = args.saved_heldout_views / f"{args.shard:02x}"
+    seal_path = shard / "receipt.json"
+    seal = json.loads(seal_path.read_bytes())
+    parent = seal["input"]
+    if (seal["status"] != "independent_review_views_prepared"
+            or parent["partition_scope"] != "heldout" or parent["shard"] != args.shard
+            or parent["review_receipt_sha256"] != checksum(source_receipt)
+            or parent["split_plan_sha256"] != checksum(args.splits)
+            or parent["review_shard_sha256"] != source["files"][f"plan/{args.shard:02x}.jsonl.gz"]):
+        raise ValueError("Saved views belong to a different source shard or split plan")
+    listing = shard / "independent-review.jsonl.gz"
+    check_file(listing, seal["files"][listing.name])
+    emit(pipe, {**parent, "partition_scope": "training", "saved_heldout_receipt_sha256": checksum(seal_path)})
+    counts = Counter()
+    preview_fields = {"status", "view_path", "view_sha256", "view_size", "gray16", "photo_identity"}
+    for row in records(listing):
+        if row.get("type") == "unavailable_view":
+            emit(pipe, {**row, "split": "train"})
+            counts["unavailable_view"] += 1
+        else:
+            if row["status"] != "independent_review_needed" or row["split"] not in ("val", "test"):
+                raise ValueError("Expected a held-out source preview awaiting picture review")
+            path = local_child(shard, row["view_path"])
+            jpeg = path.read_bytes()
+            if hashlib.sha256(jpeg).hexdigest() != row["view_sha256"]:
+                raise ValueError(f"Saved preview bytes changed: {path}")
+            entry = {key: value for key, value in row.items() if key not in preview_fields}
+            emit(pipe, {"type": "view", "view_size": row["view_size"], "view_sha256": row["view_sha256"],
+                        "gray16": row["gray16"], "displayed_rgb_sha256": row["photo_identity"],
+                        "jpeg": base64.b64encode(jpeg).decode("ascii"), "references": [{**entry, "split": "train"}]})
+            counts["view"] += 1
+        counts["accounted_refs"] += 1
+        if counts["accounted_refs"] % 1000 == 0:
+            write_json(args.work / "source-progress.json", dict(counts))
+    if counts["accounted_refs"] != parent["candidate_refs"] or counts["accounted_refs"] != seal["counts"]["accounted_refs"]:
+        raise ValueError("Saved views did not cover all formerly held-out references")
+    write_json(args.work / "source-progress.json", dict(counts))
+    emit(pipe, {"type": "complete", "counts": dict(counts)})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("archive", "review", "splits", "work"):
@@ -237,11 +283,14 @@ def main():
     parser.add_argument("--shard", type=int, required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--scope", choices=("all", "training", "heldout"), default="all")
+    parser.add_argument("--saved-heldout-views", type=Path)
     parser.add_argument("--keep-independent", action="store_true",
                         help="Write independent review views and their provenance on the archive host")
     args = parser.parse_args()
     if args.keep_independent and args.scope != "heldout":
         parser.error("--keep-independent requires --scope heldout")
+    if args.saved_heldout_views and args.scope != "training":
+        parser.error("--saved-heldout-views requires --scope training")
     args.archive, args.review, args.work = args.archive.resolve(), args.review.resolve(), args.work.resolve()
     os.umask(0o077)
     args.work.mkdir(parents=True, exist_ok=False)
@@ -253,7 +302,11 @@ def main():
                    "counts": dict(counts), "files": {target.name: checksum(target)}})
     else:
         with gzip.open(sys.stdout.buffer, "wt", encoding="utf-8", compresslevel=1) as pipe:
-            review_media(args, pipe)
+            if args.saved_heldout_views:
+                args.saved_heldout_views = args.saved_heldout_views.resolve()
+                replay_heldout_views(args, pipe)
+            else:
+                review_media(args, pipe)
 
 
 if __name__ == "__main__":

@@ -883,6 +883,8 @@ def legacy_samples(args, rows, reviewed_regression, excluded):
             emit(excluded, {"origin": "legacy", "source_media": row["image"], "reason": "regression_review_pending"})
             continue
         split, exposure = ("train", None) if decision == "training_candidate" else reviewed_regression.pop(sha)
+        if getattr(args, "small_class_train_test", False):
+            split, exposure = "train", None
         original = Path(row["image"])
         source = (
             cached_image(args.legacy_media_cache, sha) if args.legacy_media_cache is not None
@@ -1126,6 +1128,8 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
 
 
 def freeze(args, stage):
+    small_class = getattr(args, "small_class_train_test", False)
+    splits = ("train", "test") if small_class else SPLITS
     legacy_receipt = args.legacy_partitions / "receipt.json"
     inputs = {
         "archive_reviews": args.accepted, "legacy_partitions": legacy_receipt,
@@ -1194,14 +1198,16 @@ def freeze(args, stage):
     if not archive_splits:
         raise ValueError("No approved archive data")
     legacy_splits = {split for split, _ in old_approvals.values()}
+    if small_class and "val" in archive_splits:
+        raise ValueError("The train/test policy needs every approved sample assigned to train or test")
     missing = []
-    if "test" not in legacy_splits:
+    if not small_class and "test" not in legacy_splits:
         missing.append("historical regression test")
     if "train" not in archive_splits:
         missing.append("archive training")
     if "test" not in archive_splits:
         missing.append("independent archive test")
-    if "val" not in legacy_splits | archive_splits:
+    if not small_class and "val" not in legacy_splits | archive_splits:
         missing.append("validation")
     if missing:
         raise ValueError("Missing reviewed split declarations: " + ", ".join(missing))
@@ -1232,7 +1238,7 @@ def freeze(args, stage):
             group = capture_groups.get(row["media_sha256"])
             if "train" in row["exact_legacy_splits"] and groups.get(("capture_link", group)) in ("val", "test"):
                 raise ValueError(f"Reviewed capture group overlaps with historical training: {group}")
-    for split in SPLITS:
+    for split in splits:
         (stage / "images" / split).mkdir(parents=True)
         (stage / "labels" / split).mkdir(parents=True)
     counters, images_seen, lists = defaultdict(Counter), {}, defaultdict(list)
@@ -1251,12 +1257,16 @@ def freeze(args, stage):
                         link_legacy=args.legacy_media_cache is not None, capture_groups=capture_groups,
                         compact_train_video=getattr(args, "compact_train_video", False), display_groups=display_groups,
                         verified_legacy=verified_legacy)
-    if not counters["train"]["legacy"] or not lists["test-legacy"]:
+    if not counters["train"]["legacy"] or (not small_class and not lists["test-legacy"]):
         raise ValueError("The approved historic data needs training and regression samples")
     if not (counters["train"]["archive_photo"] + counters["train"]["archive_video"]) or not lists["test-archive"]:
         raise ValueError("The approved archive needs distinct training and independent test samples")
-    if not lists["val"]:
+    if not small_class and not lists["val"]:
         raise ValueError("The approved dataset needs a validation split")
+    if small_class:
+        train_classes, test_classes = counters["train_class_images"], counters["test_class_images"]
+        if any(train_classes[code] == 0 or train_classes[code] + count <= 3 for code, count in test_classes.items()):
+            raise ValueError("A test class has three or fewer distinct images or no remaining training image")
 
     for split, paths in lists.items():
         (stage / f"{split}.txt").write_text("\n".join(paths) + "\n", encoding="utf-8")
@@ -1266,15 +1276,18 @@ def freeze(args, stage):
     check_file(stage / "classes.json", input_hashes["class_registry"])
     write_json(stage / "class-counts.json", {
         split: {"images": counters[f"{split}_class_images"], "boxes": counters[f"{split}_class_boxes"]}
-        for split in SPLITS
+        for split in splits
     })
+    sample_lists = {split: f"{split}.txt" for split in splits}
     write_json(stage / "data.yaml", {
-        **{split: f"{split}.txt" for split in SPLITS}, "names": [row["name"] for row in registry],
+        **sample_lists, "val": "test.txt" if small_class else "val.txt", "names": [row["name"] for row in registry],
     })
     artifacts = (
         "data.yaml", "classes.json", "manifest.jsonl.gz", "excluded.jsonl.gz", "class-counts.json",
-        "train.txt", "val.txt", "test.txt", "test-legacy.txt", "test-archive.txt",
+        *sample_lists.values(), "test-archive.txt",
     )
+    if not small_class:
+        artifacts += ("test-legacy.txt",)
     if capture_links is not None:
         name = "metadata/reviewed-capture-links.jsonl" + (".gz" if capture_links.suffix == ".gz" else "")
         shutil.copyfile(capture_links, stage / name)
@@ -1299,17 +1312,21 @@ def freeze(args, stage):
         "purpose": "comparison", "status": "frozen",
         "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "inputs": input_hashes,
-        "split_sizes": {split: len(lists[split]) for split in SPLITS},
+        "split_sizes": {split: len(lists[split]) for split in splits},
         "train_box_policy": {
             "input_size": TRAIN_IMAGE_SIZE, "min_short_side_px": MIN_TRAIN_BOX_SIDE,
             "max_aspect_ratio": MAX_TRAIN_BOX_ASPECT, "legacy_normalized_edge_tolerance": LEGACY_EDGE_TOLERANCE,
             "reject": "whole_sample",
         },
         "train_sources": {name: counters["train"][name] for name in ("legacy", "archive_photo", "archive_video")},
-        "split_sources": {split: counters[split] for split in SPLITS},
+        "split_sources": {split: counters[split] for split in splits},
         "duplicates_skipped": counters["duplicate"],
         "files": {name: checksum(stage / name) for name in artifacts},
     }
+    if small_class:
+        receipt["split_policy"] = "small_class_train_test"
+        receipt["test_fraction_target"] = 0.10
+        receipt["training_only_class_max_images"] = 3
     if counters["compact_training_video"]["frames"]:
         receipt["compact_training_video"] = {
             "frames": counters["compact_training_video"]["frames"],
@@ -1338,6 +1355,8 @@ def main():
                         help="Verified loader-size WebP media prepared from approved archive training sources")
     parser.add_argument("--compact-train-video", action="store_true",
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
+    parser.add_argument("--small-class-train-test", action="store_true",
+                        help="Freeze an approved train/test split with the test manifest shared by YOLO val")
     legacy = parser.add_mutually_exclusive_group(required=True)
     legacy.add_argument("--legacy-root", type=Path)
     legacy.add_argument("--legacy-media-cache", type=Path)

@@ -95,6 +95,8 @@ def serve(args):
                 cmd = [sys.executable, "-u", str(tool), "--archive", str(args.archive), "--review", str(args.review),
                        "--splits", str(args.splits), "--work", str(attempt), "--shard", str(shard),
                        "--workers", str(args.workers), "--scope", args.scope]
+                if args.saved_heldout_views:
+                    cmd.extend(("--saved-heldout-views", str(args.saved_heldout_views)))
                 digest = hashlib.sha256()
                 count = 0
                 with (run / f"{key}.log").open("xb") as log, subprocess.Popen(
@@ -115,7 +117,8 @@ def serve(args):
 
     with Server((args.bind, 0), Request) as server:
         write_json(run / "ready.json", {"status":"listening", "port":server.server_address[1],
-                   "review_receipt_sha256":checksum(source_review), "split_plan_sha256":checksum(args.splits)})
+                   "review_receipt_sha256":checksum(source_review), "split_plan_sha256":checksum(args.splits),
+                   "saved_heldout_views": bool(args.saved_heldout_views)})
         print((run / "ready.json").read_text(), flush=True)
         server.serve_forever()
 
@@ -227,6 +230,7 @@ def main():
     server.add_argument("--parallel", type=int, default=3)
     server.add_argument("--workers", type=int, default=4)
     server.add_argument("--scope", choices=("all", "training"), default="training")
+    server.add_argument("--saved-heldout-views", type=Path)
     for field in ("primary", "secondary", "control"):
         client.add_argument(f"--{field}", type=Path, required=True)
     for field in ("primary-sha256", "secondary-sha256", "review-sha256", "split-sha256"):
@@ -238,6 +242,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.mode == "serve":
+        if args.saved_heldout_views and args.scope != "training":
+            parser.error("--saved-heldout-views requires --scope training")
         serve(args)
     else:
         if (len(set(args.devices)) != len(args.devices) or len(set(args.shards)) != len(args.shards)

@@ -23,7 +23,7 @@ from pbiomon_freeze_dataset import (
     verified_segment_inputs, verified_video_timing, video_frames,
 )
 from pbiomon_sync import digest, resource_key
-from pbiomon_train import checksum
+from pbiomon_train import checksum, verify_dataset
 
 
 class CaptureLinkTests(unittest.TestCase):
@@ -117,6 +117,44 @@ class DeclaredSplitTests(unittest.TestCase):
             # Reaching the missing legacy payload verifies that declared roles passed preflight.
             with self.assertRaisesRegex(ValueError, "missing file: .*legacy-partitions"):
                 freeze(args, root / "stage")
+
+    def test_two_split_freeze_uses_one_test_list_and_checks_rare_classes_after_deduplication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            args = split_metadata(root, ["train", "test"], ["test"])
+            args.small_class_train_test = True
+            args.legacy_media_cache = None
+            receipt_path = root / "receipt.json"
+            receipt = json.loads(receipt_path.read_bytes())
+            for name in receipt["files"]:
+                with gzip.open(root / name, "wt"):
+                    pass
+                receipt["files"][name] = checksum(root / name)
+            receipt_path.write_text(json.dumps(receipt))
+            samples = []
+            for i, (split, origin) in enumerate((("train", "legacy"), ("train", "archive_photo"),
+                                                 ("train", "archive_photo"), ("test", "archive_photo"))):
+                image = root / f"{i}.jpg"
+                Image.new("RGB", (48, 48), (i * 40, 0, 0)).save(image)
+                samples.append((str(i), split, origin, image, [(0, .5, .5, .4, .4)],
+                                {"original_sha256": checksum(image), "group_id": str(i)}))
+            stage = root / "stage"
+            stage.mkdir()
+            with (mock.patch("pbiomon_freeze_dataset.legacy_samples", return_value=samples[:1]),
+                  mock.patch("pbiomon_freeze_dataset.approved_archive", return_value=samples[1:])):
+                freeze(args, stage)
+            seal = stage / "receipt.json"
+            data, counts = verify_dataset({"receipt": str(seal), "sha256": checksum(seal)}, "comparison")
+            self.assertEqual(counts, {"train": 3, "test": 1})
+            config = json.loads(data.read_bytes())
+            self.assertEqual(config["val"], config["test"])
+            self.assertFalse((stage / "val.txt").exists())
+            retry = root / "rare"
+            retry.mkdir()
+            with (mock.patch("pbiomon_freeze_dataset.legacy_samples", return_value=samples[:1]),
+                  mock.patch("pbiomon_freeze_dataset.approved_archive", return_value=[samples[1], samples[3]])):
+                with self.assertRaisesRegex(ValueError, "three or fewer distinct images"):
+                    freeze(args, retry)
 
 
 class PhotoIdentityTests(unittest.TestCase):

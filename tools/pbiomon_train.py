@@ -64,13 +64,17 @@ def verify_dataset(spec, purpose):
     seal = json.loads(receipt.read_bytes())
     if seal["purpose"] != purpose or seal["status"] != "frozen":
         raise ValueError("Dataset purpose or freeze status does not match the experiment")
+    small_class = seal.get("split_policy") == "small_class_train_test"
     if purpose == "comparison":
         sources = seal["train_sources"]
         if not sources["legacy"] or not (sources["archive_photo"] + sources["archive_video"]):
             raise ValueError("A formal comparison needs accepted legacy and archive samples")
         if not seal["split_sizes"]["test"]:
             raise ValueError("Independent test set is empty")
-        for artifact in ("manifest.jsonl.gz", "classes.json", "train.txt", "val.txt", "test.txt"):
+        artifacts = ("manifest.jsonl.gz", "classes.json", "train.txt", "test.txt")
+        if not small_class:
+            artifacts += ("val.txt",)
+        for artifact in artifacts:
             if artifact not in seal["files"]:
                 raise ValueError(f"Dataset receipt is missing {artifact}")
     root = receipt.parent
@@ -78,6 +82,11 @@ def verify_dataset(spec, purpose):
         name: check_file(local_child(root, name), digest)
         for name, digest in seal["files"].items()
     }
+    if small_class:
+        config = json.loads(files["data.yaml"].read_bytes())
+        if (set(seal["split_sizes"]) != {"train", "test"} or "val.txt" in files
+                or config["train"] != "train.txt" or config["val"] != "test.txt" or config["test"] != "test.txt"):
+            raise ValueError("The train/test policy requires one shared held-out test manifest")
     return files["data.yaml"], seal["split_sizes"]
 
 
@@ -224,7 +233,8 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
 
     def check_loaded(trainer):
         actual = {"train": len(trainer.train_loader.dataset), "val": len(trainer.test_loader.dataset)}
-        if actual != {key: counts[key] for key in actual}:
+        expected = {"train": counts["train"], "val": counts["val"] if "val" in counts else counts["test"]}
+        if actual != expected:
             raise ValueError(f"Ultralytics loaded unexpected split sizes: {actual}")
         dataset = trainer.train_loader.dataset
         if compact and (
@@ -274,7 +284,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         "data": str(data), "epochs": options["epochs"], "batch": options["batch"],
         "imgsz": TRAIN_IMAGE_SIZE, "workers": options["workers"], "device": device, "amp": True,
         "optimizer": "AdamW", "lr0": options["lr0"], "nbs": options["nbs"],
-        "seed": options["seed"], "patience": 0, "val": True, "plots": False,
+        "seed": options["seed"], "patience": 0, "val": "val" in counts, "plots": False,
         "cache": False, "compile": False, "pretrained": True,
         "project": str(run.parent), "name": run.name, "exist_ok": True,
     }

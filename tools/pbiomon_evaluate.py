@@ -34,7 +34,7 @@ def read_recipe(path, experiment_digest):
     return opts
 
 
-def checkpoint(plan, experiment_digest, strategy):
+def checkpoint(plan, experiment_digest, strategy, *, final_epoch=False):
     if strategy == "baseline":
         spec = plan["weights"]["A"]
         return check_file(Path(spec["path"]).resolve(), spec["sha256"]), spec["sha256"]
@@ -45,7 +45,9 @@ def checkpoint(plan, experiment_digest, strategy):
             or state["experiment_sha256"] != experiment_digest
             or checksum(run / "experiment.json") != experiment_digest):
         raise ValueError(f"Strategy {strategy} does not have a completed matching run")
-    return check_file(run / "weights/best.pt", state["best_sha256"]), state["best_sha256"]
+    name = "last" if final_epoch else "best"
+    digest = state[f"{name}_sha256"]
+    return check_file(run / f"weights/{name}.pt", digest), digest
 
 
 def identity(path):
@@ -221,11 +223,13 @@ def evaluate(args, plan, experiment_digest, opts, root, count, output):
     if names != original_names or list(names) != list(range(len(registry))):
         raise ValueError("Frozen data and class registry disagree")
     train_images = json.loads((root / "class-counts.json").read_bytes())["train"]["images"]
+    dataset_seal = json.loads((root / "receipt.json").read_bytes())
+    final_epoch = dataset_seal.get("split_policy") == "small_class_train_test"
     results = {}
     with tempfile.TemporaryDirectory(dir=output) as temp:
         dataset, samples, pinned = prepare_view(root, args.split, count, names, Path(temp))
         for group in (STRATEGIES if args.strategy == "all" else (args.strategy,)):
-            path, sha = checkpoint(plan, experiment_digest, group)
+            path, sha = checkpoint(plan, experiment_digest, group, final_epoch=final_epoch)
             model = YOLO(str(path), task="detect")
             expected = dict(list(names.items())[:len(model.names)]) if group == "baseline" else names
             if not model.names or model.names != expected:
@@ -260,6 +264,8 @@ def main():
         parser.error("Independent evaluation requires the comparison experiment")
     opts = read_recipe(args.recipe, experiment)
     data, sizes = verify_dataset(plan["dataset"], "comparison")
+    if args.split not in sizes:
+        parser.error(f"This dataset has no {args.split} split")
     out = args.out.resolve()
     if out == data.parent or data.parent in out.parents:
         parser.error("Evaluation output must be outside the frozen dataset")
