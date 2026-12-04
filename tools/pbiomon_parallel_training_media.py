@@ -2,6 +2,7 @@
 """Complete a running archive preparation by building its approved tail in parallel."""
 
 import argparse
+from dataclasses import dataclass
 import datetime as dt
 import gzip
 from itertools import chain, islice, zip_longest
@@ -65,28 +66,62 @@ def split_reviews(args, before, after):
     return prefix_count, count - prefix_count
 
 
-def existing_tail_plan(args):
+@dataclass(frozen=True)
+class ExistingPart:
+    name: str
+    samples: int
+    approvals: Path
+    approved_sha: str
+    output: Path
+    state: Path
+
+
+def existing_part(args, work, plan, name):
+    output = args.out.parent / f".{args.out.name}-parallel-{name}"
+    if (not plan or plan["accepted_sha256"] != args.sha256 or plan[f"{name}_samples"] <= 0
+            or Path(plan[f"{name}_output"]) != output):
+        raise ValueError(f"The existing {name} does not match the approved archive and staging layout")
+    approved_sha = plan[f"{name}_approvals_sha256"]
+    approvals = check_file(work / "tail-approvals.jsonl", approved_sha)
+    return ExistingPart(name, plan[f"{name}_samples"], approvals, approved_sha, output, work.parent / "state.json")
+
+
+def existing_parts(args):
     work = args.existing_tail_work
-    if work.resolve() == args.work.resolve():
-        raise ValueError("Use a separate work directory for the additional part")
+    prior_work = [work]
+    if args.existing_middle_work:
+        prior_work.append(args.existing_middle_work)
+    if len({root.resolve() for root in [args.work, *prior_work]}) != len(prior_work) + 1:
+        raise ValueError("Use separate work directories for each parallel part")
     plan = load(work / "parallel-status.json")
-    if (not plan or plan["accepted_sha256"] != args.sha256 or plan["tail_samples"] <= 0
-            or plan["prefix_samples"] + plan["tail_samples"] != args.samples
-            or not 0 < args.tail_samples < plan["prefix_samples"]):
+    tail = existing_part(args, work, plan, "tail")
+    if plan["prefix_samples"] + tail.samples != args.samples:
         raise ValueError("The running tail does not match the complete approved training scope")
-    tail = args.out.parent / f".{args.out.name}-parallel-tail"
-    if Path(plan["tail_output"]) != tail:
-        raise ValueError("The running tail output is outside the original staging layout")
-    prefix_rows = check_file(work / "prefix-approvals.jsonl", plan["prefix_approvals_sha256"])
-    tail_rows = check_file(work / "tail-approvals.jsonl", plan["tail_approvals_sha256"])
+    parts = [tail]
+    if args.existing_middle_work:
+        work = args.existing_middle_work
+        middle_plan = load(work / "parallel-status.json")
+        middle = existing_part(args, work, middle_plan, "middle")
+        if (middle_plan["tail_approvals_sha256"] != tail.approved_sha
+                or middle_plan["tail_samples"] != tail.samples
+                or Path(middle_plan["tail_output"]) != tail.output
+                or middle_plan["prefix_samples"] + middle.samples != plan["prefix_samples"]):
+            raise ValueError("The running middle and tail refer to different partitions")
+        parts.insert(0, middle)
+        plan = middle_plan
+    if not 0 < args.tail_samples < plan["prefix_samples"]:
+        raise ValueError("The new part must fit within the original producer's remaining scope")
+    prefix_sha = plan["prefix_approvals_sha256"]
+    prefix_rows = check_file(work / "prefix-approvals.jsonl", prefix_sha)
     original = (row for row in records(args.accepted, compressed=args.accepted.suffix == ".gz")
                 if row["split"] == "train")
-    previous = chain(records(prefix_rows, compressed=False), records(tail_rows, compressed=False))
+    previous = chain.from_iterable(records(path, compressed=False)
+                                   for path in (prefix_rows, *(part.approvals for part in parts)))
     if any(a != b for a, b in zip_longest(original, previous)):
         raise ValueError("The running partition does not reproduce the approved resource sequence")
     prefix_args = argparse.Namespace(accepted=prefix_rows, samples=plan["prefix_samples"],
-                                     tail_samples=args.tail_samples, sha256=plan["prefix_approvals_sha256"])
-    return prefix_args, tail, plan
+                                     tail_samples=args.tail_samples, sha256=prefix_sha)
+    return prefix_args, parts
 
 
 def identity(row, frame):
@@ -220,6 +255,8 @@ def main():
                         help="Target size of the new part, taken from the end of the remaining prefix")
     parser.add_argument("--existing-tail-work", type=Path,
                         help="Reuse the first parallel tail's plan and sealed output")
+    parser.add_argument("--existing-middle-work", type=Path,
+                        help="Reuse the previous middle part along with the existing tail")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--prefetch", type=int, default=32)
     parser.add_argument("--prefix", type=Path, action="append", default=[])
@@ -228,6 +265,8 @@ def main():
     os.umask(0o077)
     if not 0 < args.tail_samples < args.samples:
         parser.error("The tail must contain only part of the approved training data")
+    if args.existing_middle_work and not args.existing_tail_work:
+        parser.error("--existing-middle-work requires --existing-tail-work")
     if args.live_index.parent.parent != args.out.parent or not args.live_index.parent.name.startswith(f".{args.out.name}-"):
         parser.error("Use the running stage's temporary index beside the intended output")
     check_file(args.accepted, args.sha256)
@@ -245,42 +284,40 @@ def main():
 
     args.work.mkdir(parents=True, exist_ok=True)
     prefix, tail = args.work / "prefix-approvals.jsonl", args.work / "tail-approvals.jsonl"
-    additional = existing_tail_plan(args) if args.existing_tail_work else None
-    prefix_count, tail_count = split_reviews(additional[0] if additional else args, prefix, tail)
+    prefix_args, reused = existing_parts(args) if args.existing_tail_work else (args, [])
+    prefix_count, part_count = split_reviews(prefix_args, prefix, tail)
     prefix_sha, tail_sha = checksum(prefix), checksum(tail)
     progress = args.work / "parallel-status.json"
-    details = {"accepted_sha256": args.sha256, "prefix_samples": prefix_count, "tail_samples": tail_count,
-               "prefix_approvals_sha256": prefix_sha, "tail_approvals_sha256": tail_sha,
+    details = {"accepted_sha256": args.sha256, "prefix_samples": prefix_count, "prefix_approvals_sha256": prefix_sha,
                "original_stage_pid": pid, "original_start_tick": start}
-    prepared_tail = args.out.parent / f".{args.out.name}-parallel-tail"
-    prepared_prefix = args.out.parent / f".{args.out.name}-parallel-prefix"
-    combined = args.out.parent / f".{args.out.name}-parallel-combined"
-    if additional:
-        _, prior_tail, prior_plan = additional
-        prepared_tail = args.out.parent / f".{args.out.name}-parallel-middle"
-        prepared_prefix = args.out.parent / f".{args.out.name}-parallel-refined-prefix"
-        combined = args.out.parent / f".{args.out.name}-parallel-refined-combined"
-        details.update({"middle_samples": tail_count, "middle_approvals_sha256": tail_sha,
-                        "tail_samples": prior_plan["tail_samples"], "tail_approvals_sha256": prior_plan["tail_approvals_sha256"],
-                        "tail_output": str(prior_tail), "middle_output": str(prepared_tail)})
-    else:
-        details["tail_output"] = str(prepared_tail)
-    write_json(progress, {"status": "building_middle" if additional else "building_tail", **details, "at": now()})
-    if not build_tail(args, tail, prepared_tail, tail_sha, tail_count):
+    kind, variant = ("tail", "") if not reused else (
+        ("additional", "-expanded") if args.existing_middle_work else ("middle", "-refined")
+    )
+    prepared_tail = args.out.parent / f".{args.out.name}-parallel-{kind}"
+    prepared_prefix = args.out.parent / f".{args.out.name}-parallel{variant}-prefix"
+    combined = args.out.parent / f".{args.out.name}-parallel{variant}-combined"
+    details.update({f"{kind}_samples": part_count, f"{kind}_approvals_sha256": tail_sha,
+                    f"{kind}_output": str(prepared_tail)})
+    for part in reused:
+        details.update({f"{part.name}_samples": part.samples, f"{part.name}_approvals_sha256": part.approved_sha,
+                        f"{part.name}_output": str(part.output)})
+    write_json(progress, {"status": f"building_{kind}", **details, "at": now()})
+    if not build_tail(args, tail, prepared_tail, tail_sha, part_count):
         write_json(progress, {"status": "original_complete", **details, "at": now()})
         return
     sources = [prepared_prefix, prepared_tail]
-    if additional:
-        write_json(progress, {"status": "waiting_for_verified_tail", **details, "at": now()})
-        while not verified_receipt(prior_tail, prior_plan["tail_approvals_sha256"], prior_plan["tail_samples"]):
+    if reused:
+        write_json(progress, {"status": "waiting_for_verified_parts", **details, "at": now()})
+    for part in reused:
+        while not verified_receipt(part.output, part.approved_sha, part.samples):
             if verified_receipt(args.out, args.sha256, args.samples):
                 write_json(progress, {"status": "original_complete", **details, "at": now()})
                 return
-            previous_state = load(args.existing_tail_work.parent / "state.json") or {}
+            previous_state = load(part.state) or {}
             if previous_state.get("status") == "failed":
-                raise RuntimeError("The previously scheduled tail did not produce a verified receipt")
+                raise RuntimeError(f"The previously scheduled {part.name} did not produce a verified receipt")
             time.sleep(30)
-        sources.append(prior_tail)
+        sources.append(part.output)
     write_json(progress, {"status": "waiting_for_original_prefix", **details, "at": now()})
     while not verified_receipt(args.out, args.sha256, args.samples):
         if process_start(pid) != start:
