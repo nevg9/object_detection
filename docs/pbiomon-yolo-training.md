@@ -567,3 +567,19 @@ python3 tools/pbiomon_classes.py extend \
   --engine-sha256 "$engine_sha256" --images "$benchmark_images" \
   --confidence "$fixed_confidence" --out "$latency_output"
 ```
+
+## 24 卡串行对照
+
+混合数据版 `small-class-mixed-20261204-202519` 将新旧合格样本按小类和拍摄组分成训练、测试两集。划分清单为训练 1,307,898 张、测试 145,322 张，视频按帧计数。只有 1～3 张的小类全部留在训练。旧库测试样本保留历史训练曝光标记，评估时可按新旧来源分别读取。
+
+由 image2 上的串行队列等待 `data-loader-verification.json`。冻结回执、实际加载数量和标签缓存摘要核验后，把同一数据版同步至 image1、image3。三台训练机从本机盘读取，视频只分发入集帧。启用万兆通路时，NCCL 固定走 `ens6f0np0`，训练机间的控制连接使用各自的管理口。
+
+| 顺序 | 初始化 | GPU | 输入与训练预算 |
+| --- | --- | ---: | --- |
+| A | 现网 YOLO11m 权重，按原 ID 扩展分类头 | 24 | 640，20 轮，AdamW，初始学习率 0.0003 |
+| B | 官方 YOLO11m COCO 权重 | 24 | 同 A |
+| C | 官方 YOLO26m COCO 权重 | 24 | 同 A |
+
+每台 8 张 T4，初始每卡 batch 为 4，全局 batch 为 96。每组排队时复查 GPU 计算占用和当次驱动的不可纠正 ECC。当前组全部进程退出且最终权重摘要通过核对后，启动下一组。训练结束的测试指标保存在各组 `results.csv` 和队列的 `comparison-results.json`。
+
+队列每 30 秒记录当前组、轮次、批次和节点状态。发生进程或通信故障时，结束本次任务的进程组，从最近已核验的整轮检查点恢复。显存不足时先减小每卡微批次，以 96 为梯度累积目标。故障卡、被占用卡和缺失节点会让队列等待 24 卡重新齐备。训练状态、故障和恢复动作分别见 `serial-training/status.json`、`serial-training/events.jsonl` 和 `serial-training/attempts/`。 [串行调度入口](../tools/pbiomon_serial_train.py)

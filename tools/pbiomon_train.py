@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 
 TRAIN_IMAGE_SIZE = 640
@@ -146,7 +147,10 @@ def preserve_legacy_head(model, weights, old_count, new_count):
 def run_training(args, experiment, experiment_digest, run, data, counts, initial):
     purpose = experiment["purpose"]
     options = experiment["training"]
+    external = args.ddp_worker and "local_gpus" in options
     gpus = options.get("gpus", 1)
+    local_gpus = options["local_gpus"] if external else gpus
+    batch = int(os.environ.get("PBIO_GLOBAL_BATCH", options["batch"])) if external else options["batch"]
     rank = int(os.environ.get("RANK", "-1"))
     leader = rank in (-1, 0)
     os.environ["YOLO_OFFLINE"] = "true"
@@ -176,9 +180,9 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         actual = compact_training_video_settings()
         if actual["ultralytics"] != ultralytics.__version__ or any(expected != actual for expected in compact):
             raise ValueError("Prepared training media requires the sealed Ultralytics and OpenCV settings")
-    if not torch.cuda.is_available() or torch.cuda.device_count() != gpus:
-        raise ValueError(f"Set CUDA_VISIBLE_DEVICES to exactly {gpus} available GPU(s)")
-    device = ",".join(str(index) for index in range(gpus))
+    if not torch.cuda.is_available() or torch.cuda.device_count() != local_gpus:
+        raise ValueError(f"Set CUDA_VISIBLE_DEVICES to exactly {local_gpus} available GPU(s)")
+    device = ",".join(str(index) for index in range(local_gpus))
     settings.update({
         k: False for k in ("sync", "hub", "wandb", "mlflow", "neptune", "clearml",
                           "comet", "tensorboard") if k in settings
@@ -200,6 +204,28 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             raise ValueError("Class registry and dataset YAML disagree")
 
     trainer_type = None
+    if external:
+        class ClusterDetectionTrainer(DetectionTrainer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.world_size = gpus
+
+            def _setup_ddp(self):
+                # LOCAL_RANK addresses the local CUDA mask, RANK the global NCCL group.
+                torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+                self.device = torch.device("cuda", torch.cuda.current_device())
+                os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"
+                torch.distributed.init_process_group(
+                    backend="nccl", timeout=dt.timedelta(minutes=20),
+                    rank=rank, world_size=gpus,
+                )
+
+            def final_eval(self):
+                # The last epoch already evaluates the test loader on every rank.
+                # The standalone best.pt recheck invokes DDP metric collection on rank zero alone.
+                pass
+
+        trainer_type = ClusterDetectionTrainer
     if args.resume:
         checkpoint, previous = continuation(run, experiment_digest, options["epochs"])
         model = YOLO(str(checkpoint), task="detect")
@@ -218,7 +244,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             if any(names.get(index) != name for index, name in old_names.items()):
                 raise ValueError("Strategy A requires all original class IDs and names")
             if len(names) > len(old_names):
-                class ExpandedDetectionTrainer(DetectionTrainer):
+                class ExpandedDetectionTrainer(trainer_type or DetectionTrainer):
                     def get_model(self, cfg=None, weights=None, verbose=True):
                         target = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
                         levels = preserve_legacy_head(target, weights, len(old_names), len(names))
@@ -280,8 +306,44 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     model.add_callback("on_train_start", check_loaded)
     model.add_callback("on_train_start", mark_resume)
     model.add_callback("on_model_save", save_continuation)
+    if external and leader:
+        progress_path = Path(os.environ["PBIO_TRAIN_PROGRESS"])
+        phase, batches, last_event = "initializing", 0, 0.0
+
+        def progress(trainer=None, *, force=False):
+            nonlocal last_event
+            current = time.monotonic()
+            if force or current - last_event >= 20:
+                last_event = current
+                write_json(progress_path, {
+                    "phase": phase, "epoch": getattr(trainer, "epoch", -1) + 1,
+                    "batches": batches, "world_size": gpus, "batch": batch,
+                    "at": dt.datetime.now().astimezone().isoformat(),
+                })
+
+        def count_batch(trainer):
+            nonlocal batches
+            batches += 1
+            progress(trainer)
+
+        def begin_epoch(trainer):
+            nonlocal phase
+            phase = "training"
+            progress(trainer, force=True)
+
+        def begin_evaluation(_validator):
+            nonlocal phase
+            phase = "evaluating"
+            progress(model.trainer, force=True)
+
+        progress(force=True)
+        model.add_callback("on_train_epoch_start", begin_epoch)
+        model.add_callback("on_train_batch_end", count_batch)
+        model.add_callback("on_val_start", begin_evaluation)
+        model.add_callback("on_val_batch_end", lambda _: progress(model.trainer))
+        model.add_callback("on_fit_epoch_end", lambda trainer: progress(trainer, force=True))
     common = {
-        "data": str(data), "epochs": options["epochs"], "batch": options["batch"],
+        "data": str(data), "epochs": options["epochs"], "batch": batch,
         "imgsz": TRAIN_IMAGE_SIZE, "workers": options["workers"], "device": device, "amp": True,
         "optimizer": "AdamW", "lr0": options["lr0"], "nbs": options["nbs"],
         "seed": options["seed"], "patience": 0, "val": "val" in counts, "plots": False,
@@ -291,9 +353,14 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     if purpose == "launch-check":
         common.update(close_mosaic=0, mosaic=0.0, verbose=False)
     if args.resume:
-        model.train(resume=str(checkpoint), data=str(data), device=device, save_dir=str(run))
+        resume_overrides = {"batch": batch, "workers": options["workers"]} if external else {}
+        model.train(trainer=trainer_type, resume=str(checkpoint), data=str(data), device=device,
+                    save_dir=str(run), **resume_overrides)
     else:
         model.train(trainer=trainer_type, **common)
+    if external and torch.distributed.is_initialized():
+        torch.distributed.barrier(device_ids=[int(os.environ["LOCAL_RANK"])])
+        torch.distributed.destroy_process_group()
     if not leader:
         return
     finished = model.trainer.epoch + 1 >= options["epochs"]
@@ -331,6 +398,21 @@ def main():
     root = Path(plan["runs"]).resolve() / digest[:16]
     root.mkdir(parents=True, exist_ok=True)
     run = root / args.strategy
+    if "local_gpus" in plan["training"]:
+        if not args.ddp_worker:
+            parser.error("Launch this distributed experiment through the serial trainer")
+        rank, world, local_rank, local_world = (
+            int(os.environ[name]) for name in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE")
+        )
+        training = plan["training"]
+        batch = int(os.environ.get("PBIO_GLOBAL_BATCH", training["batch"]))
+        if (world != training["gpus"] or local_world != training["local_gpus"]
+                or not 0 <= rank < world or not 0 <= local_rank < local_world <= world
+                or not world <= batch <= training["batch"] or batch % world
+                or (run / "experiment.json").read_bytes() != raw):
+            raise ValueError("Distributed worker differs from the prepared cluster experiment")
+        run_training(args, plan, digest, run, data, counts, initial)
+        return
     gpus = plan["training"].get("gpus", 1)
     if type(gpus) is not int or gpus < 1 or plan["training"]["batch"] % gpus:
         parser.error("Training batch must be divisible by the GPU count")
