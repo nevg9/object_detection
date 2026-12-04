@@ -707,8 +707,45 @@ def write_lossless_training_frame(source, target, display_size, stored_size):
         raise ValueError(f"Lossless WebP changed the training input pixels: {source.name}")
 
 
+def prepared_training_index(receipt, manifest, approvals_sha):
+    seal = json.loads(receipt.read_bytes())
+    if (
+        seal["status"] != "archive_training_media_staged"
+        or seal["archive_reviews_sha256"] != approvals_sha
+        or seal["settings"] != compact_training_video_settings()
+    ):
+        raise ValueError("Prepared training media has a different review or loader")
+    check_file(manifest, seal["files"][manifest.name])
+    root = manifest.parent.resolve()
+    results = {}
+    for row in records(manifest):
+        kind = row["type"]
+        key = resource_key(kind, row["resource_id"])
+        frame = row["frame_id"]
+        if (kind, frame) != ("PHOTO", None) and (kind != "VIDEO" or type(frame) is not int or frame < 0):
+            raise ValueError("Prepared training media has an invalid source frame")
+        token = key, media_key(row["bundle_sha256"]), media_key(row["media_sha256"]), frame
+        origin, stored = tuple(row["display_size"]), tuple(row["stored_size"])
+        if len(origin) != 2 or any(type(side) is not int or side < 10 for side in origin):
+            raise ValueError("Prepared image is missing its original display geometry")
+        fitted = training_frame_size(origin)
+        if stored != (origin if min(fitted) < 10 else fitted) or token in results:
+            raise ValueError("Prepared image geometry is invalid or repeated")
+        file = local_child(root, row["webp_path"])
+        if file.suffix != ".webp":
+            raise ValueError("Prepared training images must be lossless WebP")
+        results[token] = {
+            "path": file, "display_size": origin, "stored_size": stored,
+            "sha256": media_key(row["webp_sha256"]), "reference_jpeg_sha256": media_key(row["reference_jpeg_sha256"]),
+        }
+    if seal["sample_count"] != len(results):
+        raise ValueError("Prepared training media index is incomplete")
+    return results
+
+
 def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
-                     video_prefix=None, video_segments=None, video_timing_index=None, staged_video=None, excluded=None):
+                     video_prefix=None, video_segments=None, video_timing_index=None, staged_video=None,
+                     prepared_training=None, excluded=None):
     video_prefix = video_prefix or {}
     video_segments = video_segments or {}
     video_timing_index = video_timing_index or {}
@@ -735,16 +772,20 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
         frame_ids = [row["frame_id"] for row in frames]
         if not frames or len(frame_ids) != len(set(frame_ids)):
             raise ValueError(f"Empty or repeated frame approval: {key}")
+        prepared = None
+        if prepared_training is not None and split == "train":
+            prepared = {n: prepared_training[key, review["bundle_sha256"], review["media_sha256"], n]
+                        for n in frame_ids}
         staged_refs = staged_video.get(review["media_sha256"], {})
         use_staged = kind == "VIDEO" and all((key, review["bundle_sha256"], n) in staged_refs for n in frame_ids)
         before = None
-        if not use_staged:
+        if prepared is None and not use_staged:
             before = source.stat()
             check_file(source, review["media_sha256"])
         if kind == "PHOTO" and (frame_ids != [None] or frames[0]["ts_ms"] is not None):
             raise ValueError(f"Photo approval must describe a single still: {key}")
         photo_geometry = None
-        if kind == "PHOTO":
+        if kind == "PHOTO" and prepared is None:
             with Image.open(source) as original:
                 photo_geometry = (*original.size, original.getexif().get(274, 1))
         rows = []
@@ -771,7 +812,18 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
             work = Path(directory)
             video_timing = {}
             frame_provenance = {}
-            if kind == "VIDEO":
+            if prepared is not None:
+                images, times = {}, {}
+                for frame in frames:
+                    n = frame["frame_id"]
+                    item = prepared[n]
+                    if tuple(frame["display_size"]) != item["display_size"]:
+                        raise ValueError(f"Prepared training media conflicts with reviewed display size: {key}")
+                    images[n] = item["path"]
+                    times[n] = None
+                    frame_provenance[n] = {"prepared_training_media": {k: item[k] for k in
+                                            ("stored_size", "sha256", "reference_jpeg_sha256")}}
+            elif kind == "VIDEO":
                 time_basis = review.get("video_time_basis", "first_decoded_frame")
                 if "video_time_basis_evidence" in review:
                     video_timing["video_time_basis_evidence"] = review["video_time_basis_evidence"]
@@ -802,9 +854,10 @@ def approved_archive(args, plans, stage, registry, class_ids, photo_overlaps, *,
                 images, times = {None: path}, {None: None}
             for labels, frame in rows:
                 n = frame["frame_id"]
+                size = prepared[n]["stored_size"] if prepared is not None else tuple(frame["display_size"])
                 sample = key if n is None else f"{key}__f{n}"
                 with Image.open(images[n]) as image:
-                    if image.size != tuple(frame["display_size"]):
+                    if image.size != size or (prepared is not None and image.format != "WEBP"):
                         raise ValueError(f"Decoded frame size disagrees with approval: {sample}")
                 yield sample, split, f"archive_{kind.lower()}", images[n], labels, {
                     "resource_key": key, "resource_id": review["resource_id"], "source_media": bundle["file"]["path"],
@@ -991,8 +1044,11 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             counters["duplicate"][origin] += 1
             emit(excluded, {"origin": origin, "key": key, "reason": "duplicate_source"})
             continue
+        prepared = metadata.get("prepared_training_media")
         stored_size = None
-        if compact_train_video and split == "train" and origin == "archive_video":
+        if prepared:
+            stored_size = prepared["stored_size"]
+        elif compact_train_video and split == "train" and origin == "archive_video":
             display_size = tuple(metadata["reviewed_frame"]["display_size"])
             resized = training_frame_size(display_size)
             if min(resized) >= 10:
@@ -1001,8 +1057,19 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
         image_path = stage / "images" / split / (key + suffix)
         target = stage / "labels" / split / (key + ".txt")
         link = link_legacy and origin == "legacy"
+        prepared_link = False
         reference_sha = None
-        if stored_size is not None:
+        if prepared:
+            check_file(path, prepared["sha256"])
+            info = path.stat()
+            prepared_link = info.st_dev == stage.stat().st_dev and (info.st_mode & 0o777) == 0o400
+            if prepared_link:
+                os.link(path, image_path, follow_symlinks=False)
+            else:
+                shutil.copyfile(path, image_path)
+            reference_sha = prepared["reference_jpeg_sha256"]
+            metadata = {**metadata, "reference_jpeg_sha256": reference_sha, "stored_image_size": stored_size}
+        elif stored_size is not None:
             reference_sha = checksum(path)
             write_lossless_training_frame(path, image_path, display_size, stored_size)
             metadata = {**metadata, "reference_jpeg_sha256": reference_sha, "stored_image_size": stored_size}
@@ -1012,6 +1079,8 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             shutil.copyfile(path, image_path)
         if not link:
             image_sha = checksum(image_path)
+        if prepared and image_sha != prepared["sha256"]:
+            raise ValueError(f"Prepared training image changed during export: {path}")
         if origin == "legacy" and image_sha != metadata["original_sha256"]:
             raise ValueError(f"Historical photo no longer matches its scan: {path}")
         # Resizing can make distinct source frames identical at 640. Keep the original sample identity.
@@ -1033,7 +1102,7 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             emit(excluded, {"origin": origin, "key": key, "reason": reason})
             continue
         target.write_text(label_text, encoding="ascii")
-        if not link:
+        if not (link or prepared_link):
             image_path.chmod(0o400)
         target.chmod(0o400)
         relative = "./" + str(image_path.relative_to(stage))
@@ -1042,7 +1111,9 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             cohort = "legacy" if origin == "legacy" else "archive"
             lists[f"test-{cohort}"].append(relative)
         counters[split][origin] += 1
-        if stored_size is not None:
+        if prepared:
+            counters["prepared_archive_training"][origin] += 1
+        elif stored_size is not None:
             counters["compact_training_video"]["frames"] += 1
         class_ids = sorted({row[0] for row in normalized})
         counters[f"{split}_class_boxes"].update(row[0] for row in normalized)
@@ -1084,8 +1155,13 @@ def freeze(args, stage):
     segment_inputs = verified_segment_inputs(segment_root) if segment_root is not None else {}
     staged_root = getattr(args, "staged_video_frames", None)
     staged_inputs = staged_video_inputs(staged_root) if staged_root is not None else {}
-    video_evidence_inputs = {**prefix_inputs, **segment_inputs, **staged_inputs}
-    inputs.update(video_evidence_inputs)
+    prepared_root = getattr(args, "prepared_archive_training", None)
+    prepared_evidence = ({
+        "prepared_training_receipt": prepared_root / "receipt.json",
+        "prepared_training_index": prepared_root / "training-media.jsonl.gz",
+    } if prepared_root is not None else {})
+    media_evidence_inputs = {**prefix_inputs, **segment_inputs, **staged_inputs, **prepared_evidence}
+    inputs.update(media_evidence_inputs)
     input_hashes = {key: checksum(path) for key, path in inputs.items()}
     verified_legacy = None
     if legacy_evidence:
@@ -1133,6 +1209,10 @@ def freeze(args, stage):
     video_prefix = verified_prefix_index(prefix_inputs) if prefix_inputs else {}
     video_segments = verified_segment_index(segment_inputs) if segment_inputs else {}
     staged_video = staged_video_index(staged_inputs, input_hashes["archive_reviews"]) if staged_inputs else {}
+    prepared_training = (prepared_training_index(
+        prepared_evidence["prepared_training_receipt"], prepared_evidence["prepared_training_index"],
+        input_hashes["archive_reviews"],
+    ) if prepared_evidence else None)
     video_timing_index = {}
     timing_roots = getattr(args, "verified_video_timing", None)
     if timing_roots:
@@ -1140,7 +1220,7 @@ def freeze(args, stage):
             timing_roots, records(args.accepted, compressed=archive_compressed),
         )
         for name, (path, sha) in timing_files.items():
-            video_evidence_inputs[name] = inputs[name] = path
+            media_evidence_inputs[name] = inputs[name] = path
             input_hashes[name] = sha
     old_rows = check_file(args.legacy_partitions / "legacy-partitions.jsonl.gz", old["files"]["legacy-partitions.jsonl.gz"])
     overlaps = check_file(args.legacy_partitions / "archive-photo-overlap.jsonl.gz", old["files"]["archive-photo-overlap.jsonl.gz"])
@@ -1164,7 +1244,7 @@ def freeze(args, stage):
         new_samples = approved_archive(
             args, plans, stage, registry, class_ids, photo_overlaps, video_prefix=video_prefix,
             video_segments=video_segments, video_timing_index=video_timing_index, staged_video=staged_video,
-            excluded=excluded,
+            prepared_training=prepared_training, excluded=excluded,
         )
         for samples in (old_samples, new_samples):
             add_samples(samples, stage, manifest, excluded, counters, groups, images_seen, lists, len(registry),
@@ -1209,7 +1289,7 @@ def freeze(args, stage):
             shutil.copyfile(inputs[key], stage / name)
             check_file(stage / name, input_hashes[key])
             artifacts += (name,)
-    for key, path in {**video_evidence_inputs, **legacy_evidence}.items():
+    for key, path in {**media_evidence_inputs, **legacy_evidence}.items():
         name = f"metadata/{key}{''.join(path.suffixes)}"
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, stage / name)
@@ -1235,6 +1315,11 @@ def freeze(args, stage):
             "frames": counters["compact_training_video"]["frames"],
             "settings": compact_training_video_settings(),
         }
+    if counters["prepared_archive_training"]:
+        receipt["prepared_archive_training"] = {
+            "sources": dict(counters["prepared_archive_training"]),
+            "settings": compact_training_video_settings(),
+        }
     write_json(stage / "receipt.json", receipt)
 
 
@@ -1249,6 +1334,8 @@ def main():
     parser.add_argument("--verified-video-timing", type=Path, action="append",
                         help="Existing decoded video timing audit directory (may be repeated)")
     parser.add_argument("--staged-video-frames", type=Path, help="Frames verified and staged beside the source archive")
+    parser.add_argument("--prepared-archive-training", type=Path,
+                        help="Verified loader-size WebP media prepared from approved archive training sources")
     parser.add_argument("--compact-train-video", action="store_true",
                         help="Store training video frames as lossless WebP at the fixed 640 loader size")
     legacy = parser.add_mutually_exclusive_group(required=True)

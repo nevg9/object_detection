@@ -161,12 +161,12 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         raise ValueError(f"Runtime mismatch: expected {requested}, got {runtime}")
     spec = experiment["dataset"]
     dataset_receipt = check_file(Path(spec["receipt"]).resolve(), spec["sha256"])
-    compact = json.loads(dataset_receipt.read_bytes()).get("compact_training_video")
-    if compact is not None and (
-        compact["settings"]["ultralytics"] != ultralytics.__version__
-        or compact["settings"] != compact_training_video_settings()
-    ):
-        raise ValueError("Compact training video frames require the sealed Ultralytics and OpenCV settings")
+    seal = json.loads(dataset_receipt.read_bytes())
+    compact = [seal[name]["settings"] for name in ("prepared_archive_training", "compact_training_video") if name in seal]
+    if compact:
+        actual = compact_training_video_settings()
+        if actual["ultralytics"] != ultralytics.__version__ or any(expected != actual for expected in compact):
+            raise ValueError("Prepared training media requires the sealed Ultralytics and OpenCV settings")
     if not torch.cuda.is_available() or torch.cuda.device_count() != gpus:
         raise ValueError(f"Set CUDA_VISIBLE_DEVICES to exactly {gpus} available GPU(s)")
     device = ",".join(str(index) for index in range(gpus))
@@ -227,10 +227,10 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         if actual != {key: counts[key] for key in actual}:
             raise ValueError(f"Ultralytics loaded unexpected split sizes: {actual}")
         dataset = trainer.train_loader.dataset
-        if compact is not None and (
+        if compact and (
             dataset.imgsz != TRAIN_IMAGE_SIZE or dataset.rect or dataset.tile or trainer.args.multi_scale
         ):
-            raise ValueError("Compact training video frames require the fixed 640 detection loader")
+            raise ValueError("Prepared training media requires the fixed 640 detection loader")
         if not trainer.amp:
             raise ValueError("FP16 AMP did not pass runtime checks")
 

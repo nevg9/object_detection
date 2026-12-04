@@ -22,6 +22,11 @@ from pbiomon_train import TRAIN_IMAGE_SIZE, check_file, checksum, write_json
 PRIMARY_IOU = 0.75
 SECONDARY_IOU = 0.30
 SECONDARY_CONFIDENCE = 0.35
+SECONDARY_SUPPORT_IOU = 0.50
+MIN_TARGET_CONTRAST = 30.0
+MIN_EDGE_MARGIN = 2.0
+STRONG_PRIMARY_CONFIDENCE = 0.70
+QUALITY_RULE = "whole_target_double_detector_review_v2"
 COCO_ANIMALS_AND_PERSON = [0, *range(14, 24)]
 
 
@@ -65,7 +70,8 @@ def matched(candidate, detected, confidence, view_size):
             return proposal["training_geometry_issue"], None
         selected.append({**{k: v for k, v in boxes[obj].items() if k != "projections"},
                          "xyxy": proposal["xyxy"], "coordinate_bases": proposal["bases"],
-                         "primary_iou": round(float(match[pos]), 6)})
+                         "primary_iou": round(float(match[pos]), 6),
+                         "primary_confidence": round(float(confidence[detection]), 6)})
         view_boxes.append(options[obj][pos])
     return "primary_geometry_supported", (selected, view_boxes)
 
@@ -77,6 +83,32 @@ def uncovered(boxes, prediction):
         if confidence[i] >= SECONDARY_CONFIDENCE and ref < SECONDARY_IOU:
             return True
     return False
+
+
+def coverage_gate(image, selected, view_boxes, secondary_prediction):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape
+    for points in view_boxes:
+        x0, y0, x1, y1 = points
+        if min(x0, y0, width - x1, height - y1) < MIN_EDGE_MARGIN:
+            return "target_at_image_edge_requires_review"
+        region = gray[int(y0):int(np.ceil(y1)), int(x0):int(np.ceil(x1))]
+        bottom, top = np.percentile(region, (10, 90))
+        if top - bottom < MIN_TARGET_CONTRAST:
+            return "low_target_contrast_requires_review"
+    if uncovered(view_boxes, secondary_prediction):
+        return "possible_unboxed_secondary_detection"
+    secondary = secondary_prediction.boxes
+    confirmed = False
+    if len(secondary) >= len(view_boxes):
+        iou = overlaps(view_boxes, secondary.xyxy.cpu().numpy())
+        rows, cols = linear_sum_assignment(-iou)
+        confirmed = all(iou[i, j] >= SECONDARY_SUPPORT_IOU for i, j in zip(rows, cols))
+    if len(view_boxes) > 1 and not confirmed:
+        return "multiple_target_geometry_needs_review"
+    if not confirmed and min(box["primary_confidence"] for box in selected) < STRONG_PRIMARY_CONFIDENCE:
+        return "weak_target_evidence_requires_review"
+    return "detectors_support_review"
 
 
 def view_pixels(item):
@@ -165,7 +197,7 @@ def main(args, data):
                 raise ValueError("Secondary detector did not return a result for every view")
             vetoes = dict(zip(positions, confirms))
             for i, entry, common, resolved, points in supported:
-                state = "possible_unboxed_secondary_detection" if uncovered(points, vetoes[i]) else "detectors_support_review"
+                state = coverage_gate(images[i], resolved, points, vetoes[i])
                 result(out, entry, state, **common, selected_boxes=resolved)
 
     partial = args.out / "review-results.partial.jsonl.gz"
@@ -204,6 +236,7 @@ def main(args, data):
     write_json(args.out / "receipt.json", {
         "status": "picture_review_screened", "at": now(), "input": first, "source_counts": source_counts,
         "model_sha256": [args.primary_sha256, args.secondary_sha256], "known_missing_target_probe": "detected",
+        "quality_rule": QUALITY_RULE,
         "training_view_sample_stride": {"single_target": 197, "multiple_targets": 19},
         "counts": dict(counts), "files": {final.name: checksum(final)},
     })

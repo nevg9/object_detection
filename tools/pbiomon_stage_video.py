@@ -15,14 +15,14 @@ from pbiomon_legacy_partitions import emit, records
 from pbiomon_train import check_file, checksum, write_json
 
 
-def export(archive, approvals, stage):
+def export(archive, approvals, stage, heldout_only=False):
     approvals_sha = checksum(approvals)
     manifest = stage / "frame-index.jsonl.gz"
     seen = set()
     count = 0
     with gzip.open(manifest, "xt", encoding="utf-8", compresslevel=1) as stream:
         for review in records(approvals, compressed=approvals.suffix == ".gz"):
-            if review["type"] != "VIDEO":
+            if review["type"] != "VIDEO" or (heldout_only and review["split"] == "train"):
                 continue
             key, _, _, source, _, _, _ = version(archive, review)
             if key in seen:
@@ -68,6 +68,8 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--accepted", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--heldout-only", action="store_true",
+                        help="Stage evaluation frames when training uses separately prepared media")
     args = parser.parse_args()
     archive, output = args.archive.resolve(), args.out.resolve()
     if output == archive or archive in output.parents:
@@ -78,7 +80,7 @@ def main():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temporary:
         stage = Path(temporary)
-        export(archive, args.accepted.resolve(), stage)
+        export(archive, args.accepted.resolve(), stage, heldout_only=args.heldout_only)
         stage.rename(output)
 
 

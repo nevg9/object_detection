@@ -1,6 +1,7 @@
 """Checks for full-archive frame identity, spatial hypotheses and split boundaries."""
 
 import gzip
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +12,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from pbiomon_full_review import prepare_resource, projections
+from pbiomon_classes import extend
+from pbiomon_collect_full_review import collect
 from pbiomon_legacy_partitions import emit
 from pbiomon_review_media import review_plan
 from pbiomon_review_models import matched
@@ -86,3 +89,83 @@ class FullReviewTests(unittest.TestCase):
         candidate["boxes"][0]["projections"].append(proposal([17, 5, 117, 105]))
         status, _ = matched(candidate, prediction, confidence, [640, 640])
         self.assertEqual(status, "ambiguous_geometry_or_individual_match")
+
+    def test_recognized_source_ids_extend_a_previous_small_class_without_renumbering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = {"species": "example", "gender": "无法区分", "age": "成体"}
+            write_json(root / "registry.json", [{"id": 0, "name": "example成体", **source, "species_ids": ["first"]}])
+            write_json(root / "additional.json", [{**source, "species_id": "second"}])
+            extend(root / "registry.json", root / "additional.json", root / "classes.json")
+            updated = json.loads((root / "classes.json").read_bytes())
+            self.assertEqual(updated, [{"id": 0, "name": "example成体", **source, "species_ids": ["first", "second"]}])
+
+    def test_collect_preserves_independent_reviews_and_holds_legacy_exposure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "train"
+            shard = work / "00"
+            shard.mkdir(parents=True)
+            rule = "whole_target_double_detector_review_v2"
+            source = root / "source-receipt.json"
+            write_json(source, {"status": "whole_archive_review_prepared", "shards": 1})
+            frame = {
+                "frame_id": None, "ts_ms": None, "display_size": [640, 480], "complete": True,
+                "review_evidence": "visual test fixture",
+                "boxes": [{"species_id": "1", "species": "example", "gender": "无法区分", "age": "成体",
+                           "xyxy": [1, 2, 30, 40]}],
+            }
+            rows = shard / "review-results.jsonl.gz"
+            train_key = resource_key("PHOTO", "train")
+            with gzip.open(rows, "wt", encoding="utf-8") as output:
+                emit(output, {"status": "detectors_support_review", "resource_key": train_key, "type": "PHOTO",
+                              "split": "train", "resource_id": "train", "media_sha256": "3" * 64,
+                              "bundle_sha256": "1" * 64, "monitor_unit": "a", "captured_at": "2026-01-01 12:00:00",
+                              "frame_id": None, "display_size": frame["display_size"], "selected_boxes": frame["boxes"]})
+            write_json(shard / "receipt.json", {
+                "status": "picture_review_screened", "quality_rule": rule, "files": {rows.name: checksum(rows)},
+                "input": {"review_receipt_sha256": checksum(source), "partition_scope": "training", "candidate_refs": 1},
+            })
+            write_json(work / "receipt.json", {
+                "status": "full_media_screen_complete", "review_receipt_sha256": checksum(source), "shards": [0],
+                "shard_receipts": {"0": checksum(shard / "receipt.json")},
+            })
+            visual = root / "visual.jsonl"
+            visual.write_text(json.dumps({"resource_key": train_key, "frame_id": None, "decision": "visual_pass"}) + "\n")
+            calib = root / "calibration.json"
+            write_json(calib, {"status": "training_visual_calibration_approved", "source_review_sha256": checksum(source),
+                               "review_record": visual.name, "review_record_sha256": checksum(visual),
+                               "quality_rule": rule, "accepted_model_screen_strata": [["PHOTO", "single_target"]]})
+            independent = root / "independent.jsonl"
+            specs = (("val", "4", []), ("test", "5", []), ("test", "6", ["train"]))
+            with independent.open("w", encoding="utf-8") as output:
+                for split, letter, _ in specs:
+                    emit(output, {"type": "PHOTO", "resource_id": letter, "media_sha256": letter * 64,
+                                  "bundle_sha256": "2" * 64, "split": split, "group_id": letter, "frames": [frame]})
+            previous = root / "prior.jsonl"
+            previous.touch()
+            legacy = root / "legacy"
+            legacy.mkdir()
+            overlap = legacy / "archive-photo-overlap.jsonl.gz"
+            with gzip.open(overlap, "wt", encoding="utf-8") as output:
+                for key, sha, old in [(train_key, "3" * 64, []), *[(resource_key("PHOTO", letter), letter * 64, s)
+                                                                for _, letter, s in specs]]:
+                    emit(output, {"resource_key": key, "media_sha256": sha, "exact_legacy_splits": old,
+                                  "same_name_legacy_splits": []})
+            write_json(legacy / "receipt.json", {"files": {overlap.name: checksum(overlap)}})
+            old_version = root / "old-frozen"
+            old_version.mkdir()
+            manifest = old_version / "manifest.jsonl.gz"
+            with gzip.open(manifest, "wt", encoding="utf-8"):
+                pass
+            write_json(old_version / "receipt.json", {"status": "frozen", "files": {manifest.name: checksum(manifest)}})
+            output = root / "output"
+            output.mkdir()
+            collect(SimpleNamespace(training_review=work, source_review=source, calibration=calib,
+                                    independent=independent, manual_training=None, previous=previous,
+                                    heldout_identities=None,
+                                    legacy_frozen=old_version, legacy_partitions=legacy, capture_links=None,
+                                    near_legacy_video=None), output)
+            result = json.loads((output / "receipt.json").read_bytes())
+            self.assertEqual(result["counts"], {"train:PHOTO": 1, "val:PHOTO": 1, "test:PHOTO": 1})
+            self.assertEqual(result["review_status_counts"]["heldout_exact_legacy_match"], 1)

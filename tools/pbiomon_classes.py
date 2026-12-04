@@ -163,8 +163,13 @@ def extend(registry, approved, output):
             or gender is None or age is None
         ):
             raise ValueError(f"Approved class has an invalid species or unsupported traits: {row}")
-        if (species, gender, age) not in old_keys:
-            additions[species, gender, age].add(species_id)
+        key = species, gender, age
+        if key not in old_keys:
+            additions[key].add(species_id)
+            continue
+        existing = entries[old_keys[key]]
+        if existing.get("species_ids"):
+            existing["species_ids"] = sorted({*existing["species_ids"], species_id})
     for (species, gender, age), species_ids in sorted(additions.items()):
         name = "".join(value for value in (species, gender, age) if value != UNKNOWN)
         if name in old_names:
