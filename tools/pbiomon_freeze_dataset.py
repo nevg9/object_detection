@@ -20,7 +20,9 @@ from PIL import Image, ImageOps
 
 from pbiomon_classes import AGES, GENDERS, identification_items_absent, load_registry, missing_trait, normalize_trait
 from pbiomon_legacy_partitions import emit, records
-from pbiomon_stage_legacy import check_cache, image_path as cached_image, link_cached_image, load_verified_cache, media_key
+from pbiomon_stage_legacy import (
+    check_cache, image_path as cached_image, link_cached_image_with_fingerprint, load_verified_cache, media_key,
+)
 from pbiomon_sync import digest, resource_key
 from pbiomon_train import (
     TRAIN_IMAGE_SIZE, check_file, checksum, compact_training_video_settings, local_child, write_json,
@@ -1087,7 +1089,8 @@ def add_samples(samples, stage, manifest, excluded, counters, groups, images_see
             write_lossless_training_frame(path, image_path, display_size, stored_size)
             metadata = {**metadata, "reference_jpeg_sha256": reference_sha, "stored_image_size": stored_size}
         elif link:
-            image_sha = link_cached_image(path, image_path, original, verified_legacy)
+            image_sha, image_fingerprint = link_cached_image_with_fingerprint(path, image_path, original, verified_legacy)
+            metadata = {**metadata, "legacy_image_fingerprint": image_fingerprint}
         else:
             shutil.copyfile(path, image_path)
         if not link:

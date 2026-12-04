@@ -127,7 +127,7 @@ def load_verified_cache(cache, receipt, manifest, partition_sha, manifest_sha):
     return entries
 
 
-def link_cached_image(source, destination, expected_sha, verified):
+def link_cached_image_with_fingerprint(source, destination, expected_sha, verified):
     if not ready_image(source):
         raise FileNotFoundError(f"Verified historical image is missing from the media cache: {source}")
     before = fingerprint(source.lstat())
@@ -135,8 +135,15 @@ def link_cached_image(source, destination, expected_sha, verified):
     after = fingerprint(destination.lstat())
     # Creating a hard link updates ctime. The inode and content metadata still have to match.
     if verified is not None and verified.get(expected_sha) == before and before[:4] == after[:4]:
-        return expected_sha
-    return checksum(destination)
+        return expected_sha, after
+    actual = checksum(destination)
+    if fingerprint(destination.lstat()) != after:
+        raise ValueError(f"Historical image changed while being frozen: {destination}")
+    return actual, after
+
+
+def link_cached_image(source, destination, expected_sha, verified):
+    return link_cached_image_with_fingerprint(source, destination, expected_sha, verified)[0]
 
 
 def pack(entries, legacy_root, output):

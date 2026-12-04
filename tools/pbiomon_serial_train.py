@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 
 from pbiomon_train import check_file, checksum, continuation, restore_outputs, verify_dataset, write_json
+from pbiomon_verify_replica_legacy import check_preseed_proof, frozen_legacy_catalog
 
 
 STRATEGIES = ("A", "B", "C")
@@ -165,21 +166,36 @@ class SerialTraining:
         for split, row in loader["verified_label_caches"].items():
             check_file(directory / "labels" / (split + ".cache"), row["sha256"])
 
+    def preseed_matches(self, incoming, catalog):
+        if not catalog:
+            return False
+        try:
+            check_preseed_proof(incoming, self.work / "legacy-byte-proof", catalog)
+        except (OSError, ValueError, KeyError, TypeError, EOFError):
+            return False
+        return True
+
     def replica(self, payload):
         spec, loader, purpose = payload["dataset"], payload["loader"], payload["purpose"]
         final = self.root / "frozen"
         existing = optional_json(self.work / "replica.json")
+        reused = False
         if final.is_dir():
             if existing and existing["dataset"] == spec:
                 return existing
             self.validate_replica(final, spec, loader, purpose)
         else:
             incoming = self.root / ".frozen-replica"
+            catalog = payload.get("legacy_catalog")
             if not payload.get("transfer_complete"):
-                return {"status": "awaiting_replica"}
+                return {"status": "awaiting_replica", "reuse_legacy": self.preseed_matches(incoming, catalog)}
             self.validate_replica(incoming, spec, loader, purpose)
+            if payload.get("reused_legacy"):
+                if not self.preseed_matches(incoming, catalog):
+                    return {"status": "legacy_proof_changed"}
+                reused = True
             incoming.rename(final)
-        proof = {"status": "replica_verified", "dataset": spec, "at": now()}
+        proof = {"status": "replica_verified", "dataset": spec, "at": now(), "reused_legacy": reused}
         write_json(self.work / "replica.json", proof)
         return proof
 
@@ -297,12 +313,14 @@ class SerialTraining:
                     results[name] = {"status": "unreachable", "error": str(exc)}
         return results
 
-    def copy(self, name, source, target, fabric, *, checksum_files=False):
+    def copy(self, name, source, target, fabric, *, checksum_files=False, exclude_verified_legacy=False):
         host = self.nodes[name][fabric]
         command = ["rsync", "-a", "--mkpath", "--partial-dir=.pbiomon-partial", "--timeout=900",
                    "-e", shlex.join(self.ssh("replica"))]
         if checksum_files:
             command.extend(["--checksum", "--delete-delay"])
+        if exclude_verified_legacy:
+            command.extend(["--exclude=/images/train/legacy_*.jpg", "--exclude=/images/test/legacy_*.jpg"])
         if source.is_dir():
             command.append(str(source) + "/")
         else:
@@ -317,6 +335,12 @@ class SerialTraining:
         result = self.rpc(name, "replica", payload)
         if result["status"] == "replica_verified":
             return result
+        if result.get("reuse_legacy"):
+            self.copy(name, self.root / "frozen", ".frozen-replica/", fabric, checksum_files=True,
+                      exclude_verified_legacy=True)
+            result = self.rpc(name, "replica", {**payload, "transfer_complete": True, "reused_legacy": True})
+            if result["status"] != "legacy_proof_changed":
+                return result
         self.copy(name, self.root / "frozen", ".frozen-replica/", fabric, checksum_files=True)
         return self.rpc(name, "replica", {**payload, "transfer_complete": True})
 
@@ -379,6 +403,8 @@ class SerialTraining:
         self.signal("replicating_verified_dataset", dataset=spec, split_sizes=loader["split_sizes"])
         with (self.work / "replica-transfer.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if self.config.get("reuse_verified_legacy"):
+                payload["legacy_catalog"] = frozen_legacy_catalog(self.root / "frozen", spec["sha256"])
             for _ in range(3):
                 resources = self.all_nodes(lambda node: self.rpc(node, "resources"))
                 fabric = "fast" if all(row.get("fast") for row in resources.values()) else "management"
@@ -389,11 +415,15 @@ class SerialTraining:
                 time.sleep(WAIT_SECONDS)
             else:
                 raise RuntimeError(f"Dataset replication failed: {replicas}")
+            if any(row.get("reused_legacy") for row in replicas.values()):
+                if frozen_legacy_catalog(self.root / "frozen", spec["sha256"]) != payload["legacy_catalog"]:
+                    raise ValueError("The source historical scope changed during replica synchronization")
         for node in self.nodes:
             if node != self.name:
                 self.copy(node, self.work / "weights", "serial-training/weights/", fabric)
                 self.copy(node, experiment.parent, "serial-training/experiments/", fabric)
-        self.event("fleet_inputs_verified", dataset=spec, split_sizes=loader["split_sizes"], fabric=fabric)
+        self.event("fleet_inputs_verified", dataset=spec, split_sizes=loader["split_sizes"], fabric=fabric,
+                   reused_legacy=[name for name, state in replicas.items() if state.get("reused_legacy")])
 
         active_path = self.work / "active-attempt.json"
         training = self.config["training"]

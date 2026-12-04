@@ -98,6 +98,52 @@ def verify_fingerprints(root, manifest, names, expected_bytes):
         raise ValueError("The byte verification manifest is incomplete")
 
 
+def frozen_legacy_catalog(root, receipt_sha256):
+    receipt = json.loads(check_file(root / "receipt.json", receipt_sha256).read_bytes())
+    manifest = check_file(root / "manifest.jsonl.gz", receipt["files"]["manifest.jsonl.gz"])
+    names = {split: set() for split in SPLITS}
+    for row in records(manifest):
+        if row["origin"] != "legacy":
+            continue
+        split = row["split"]
+        signed = row.get("legacy_image_fingerprint")
+        if split not in names or signed is None:
+            return None
+        sha = media_key(row["image_sha256"])
+        name = f"legacy_{sha}.jpg"
+        relative = PurePosixPath("images") / split / name
+        if PurePosixPath(row["image"]) != relative or name in names[split]:
+            raise ValueError("The sealed historical image layout is inconsistent")
+        source = root / relative
+        if not ready_image(source):
+            raise FileNotFoundError(f"The sealed historical image is missing: {source}")
+        current = fingerprint(source.lstat())
+        if current != tuple(signed):
+            check_file(source, sha)
+            if fingerprint(source.lstat()) != current:
+                raise ValueError(f"The sealed historical image changed during verification: {source}")
+        names[split].add(name)
+    if not any(names.values()) or replica_names(root) != names:
+        return None
+    return image_catalog(names)
+
+
+def check_preseed_proof(root, evidence, expected_catalog):
+    output = evidence / "scan"
+    seal = json.loads((output / "receipt.json").read_bytes())
+    catalog = json.loads(check_file(evidence / "catalog.json", seal["catalog_sha256"]).read_bytes())
+    names = replica_names(root)
+    if (seal["status"] != "legacy_replica_bytes_verified" or seal["root"] != str(root)
+            or seal["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            or seal["splits"] != expected_catalog or catalog["splits"] != expected_catalog
+            or image_catalog(names) != expected_catalog
+            or seal["images"] != sum(map(len, names.values()))):
+        raise ValueError("The preseed byte proof does not match the finalized historical scope")
+    manifest = output / "verified-legacy-replica.jsonl.gz"
+    check_file(manifest, seal["files"][manifest.name])
+    verify_fingerprints(root, manifest, names, seal["bytes"])
+
+
 def verify_images(root, catalog_path, output, workers):
     catalog_sha = checksum(catalog_path)
     catalog = json.loads(catalog_path.read_bytes())
