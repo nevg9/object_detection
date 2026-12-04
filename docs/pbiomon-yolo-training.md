@@ -574,6 +574,8 @@ python3 tools/pbiomon_classes.py extend \
 
 由 image2 上的串行队列等待 `data-loader-verification.json`。冻结回执、实际加载数量和标签缓存摘要核验后，把同一数据版同步至 image1、image3。三台训练机从本机盘读取，视频只分发入集帧。启用万兆通路时，NCCL 固定走 `ens6f0np0`，训练机间的控制连接使用各自的管理口。
 
+image0 向 image2 交接归档包时，管理口传递目录和分片清单。同一分片的数据流优先尝试 `ens6f0np0` 上的链路本地 IPv6，连接失败时回退到 IPv4 管理口。两条链路使用同一份双向证书校验及流摘要，接收端仍逐分片核验清单。 [归档流传输入口](../tools/pbiomon_transfer_stream.py)
+
 | 顺序 | 初始化 | GPU | 输入与训练预算 |
 | --- | --- | ---: | --- |
 | A | 现网 YOLO11m 权重，按原 ID 扩展分类头 | 24 | 640，20 轮，AdamW，初始学习率 0.0003 |
