@@ -3,9 +3,11 @@
 
 import argparse
 from collections import Counter
+import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 
 from pbiomon_freeze_dataset import prepared_training_index, staged_video_index, staged_video_inputs, version
@@ -30,13 +32,20 @@ def pack(args, output):
     parts = {char: [] for char in "0123456789abcdef"}
     parts["metadata"] = []
 
-    def retain(source, relative, part):
+    def retain(source, relative, part, expected=None):
         relative = str(relative)
         if relative in files:
             return
         path = output / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        os.link(source, path, follow_symlinks=False)
+        try:
+            os.link(source, path, follow_symlinks=False)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            expected = expected or checksum(source)
+            shutil.copyfile(source, path, follow_symlinks=False)
+            check_file(path, expected)
         files.add(relative)
         parts[part].append((relative, path.stat().st_size))
 
@@ -58,18 +67,18 @@ def pack(args, output):
                 identity = key, review["bundle_sha256"], review["media_sha256"], frame["frame_id"]
                 item = training[identity]
                 path = check_file(item["path"], item["sha256"])
-                retain(path, Path("prepared") / path.relative_to(args.prepared), key[0])
+                retain(path, Path("prepared") / path.relative_to(args.prepared), key[0], item["sha256"])
         elif review["type"] == "PHOTO":
             sha = review["media_sha256"]
             check_file(original, sha)
-            retain(original, Path("archive") / raw["file"]["path"], key[0])
+            retain(original, Path("archive") / raw["file"]["path"], key[0], sha)
         else:
             sha = review["media_sha256"]
             for frame in review["frames"]:
                 identity = key, review["bundle_sha256"], frame["frame_id"]
                 item = heldout[sha][identity]
                 path = check_file(item["jpeg"], item["jpeg_sha256"])
-                retain(path, Path("heldout-video") / path.relative_to(args.heldout_frames), key[0])
+                retain(path, Path("heldout-video") / path.relative_to(args.heldout_frames), key[0], item["jpeg_sha256"])
         counts[f"{review['split']}:{review['type']}"] += len(review["frames"])
     if dict(counts) != approval_seal["counts"]:
         raise ValueError("Prepared package counts differ from the reviewed data")
