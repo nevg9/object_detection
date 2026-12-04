@@ -2,6 +2,7 @@
 """Prepare lossless, loader-size archive training media with original identity evidence."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import gzip
@@ -147,6 +148,20 @@ def reuse_media_rows(stage, approval, prepared):
     return rows
 
 
+def packed_resources(pool, reviews, pack, workers, prefetch):
+    if prefetch is None:
+        while batch := list(islice(reviews, workers)):
+            yield from pool.map(pack, batch)
+        return
+
+    pending = deque(pool.submit(pack, row) for row in islice(reviews, prefetch))
+    while pending:
+        packed = pending.popleft().result()
+        if (row := next(reviews, None)) is not None:
+            pending.append(pool.submit(pack, row))
+        yield packed
+
+
 def export(args, output):
     approved_sha = checksum(args.accepted)
     recovered = recovery_images(args)
@@ -168,13 +183,12 @@ def export(args, output):
         count = 0
         reused_count = 0
         last_progress = 0
-        while batch := list(islice(review, args.workers)):
-            for reused, rows in pool.map(pack, batch):
-                for row in rows:
-                    emit(stream, row)
-                    count += 1
-                if reused:
-                    reused_count += len(rows)
+        for reused, rows in packed_resources(pool, review, pack, args.workers, getattr(args, "prefetch", None)):
+            for row in rows:
+                emit(stream, row)
+                count += 1
+            if reused:
+                reused_count += len(rows)
             if count - last_progress >= 1000:
                 write_json(output / "progress.json", {"status": "preparing_training_media", "samples_written": count,
                                                      "samples_reused": reused_count})
@@ -198,12 +212,15 @@ def main():
                         help="Reuse sealed, loader-equivalent images with the same original, annotation and frame")
     parser.add_argument("--reuse-only", action="store_true", help="Require all training images to be staged already")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--prefetch", type=int, help="Keep up to this many approved resources queued or running")
     args = parser.parse_args()
     args.archive, args.out = args.archive.resolve(), args.out.resolve()
     if args.out == args.archive or args.archive in args.out.parents:
         parser.error("Prepared media must be outside the source archive")
     if args.workers < 1:
         parser.error("--workers must be positive")
+    if args.prefetch is not None and args.prefetch < 1:
+        parser.error("--prefetch must be positive")
     os.umask(0o077)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.exists():
