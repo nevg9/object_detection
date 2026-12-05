@@ -2,6 +2,7 @@
 """Run a pinned Pbiomon comparison and resume from an intact epoch checkpoint."""
 
 import argparse
+import gc
 import datetime as dt
 import fcntl
 import hashlib
@@ -257,7 +258,10 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
 
                 trainer_type = ExpandedDetectionTrainer
 
+    gc_frozen = False
+
     def check_loaded(trainer):
+        nonlocal gc_frozen
         actual = {"train": len(trainer.train_loader.dataset), "val": len(trainer.test_loader.dataset)}
         expected = {"train": counts["train"], "val": counts["val"] if "val" in counts else counts["test"]}
         if actual != expected:
@@ -269,6 +273,13 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             raise ValueError("Prepared training media requires the fixed 640 detection loader")
         if not trainer.amp:
             raise ValueError("FP16 AMP did not pass runtime checks")
+        if external and purpose == "comparison" and not gc.get_freeze_count():
+            # The loaded dataset lives for the run. Scanning its object graph between steps
+            # can pause one rank for seconds while the others wait for its next reduction.
+            gc.collect()
+            gc.freeze()
+            gc_frozen = True
+            print(f"Pbiomon rank {rank}: froze {gc.get_freeze_count()} initialized Python objects", flush=True)
 
     def save_continuation(trainer):
         completed = trainer.epoch + 1
@@ -352,12 +363,16 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     }
     if purpose == "launch-check":
         common.update(close_mosaic=0, mosaic=0.0, verbose=False)
-    if args.resume:
-        resume_overrides = {"batch": batch, "workers": options["workers"]} if external else {}
-        model.train(trainer=trainer_type, resume=str(checkpoint), data=str(data), device=device,
-                    save_dir=str(run), **resume_overrides)
-    else:
-        model.train(trainer=trainer_type, **common)
+    try:
+        if args.resume:
+            resume_overrides = {"batch": batch, "workers": options["workers"]} if external else {}
+            model.train(trainer=trainer_type, resume=str(checkpoint), data=str(data), device=device,
+                        save_dir=str(run), **resume_overrides)
+        else:
+            model.train(trainer=trainer_type, **common)
+    finally:
+        if gc_frozen:
+            gc.unfreeze()
     if external and torch.distributed.is_initialized():
         torch.distributed.barrier(device_ids=[int(os.environ["LOCAL_RANK"])])
         torch.distributed.destroy_process_group()
