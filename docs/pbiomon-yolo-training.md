@@ -603,3 +603,13 @@ python3 -B -u show_training_metrics.py --follow
 ```
 
 队列每 30 秒记录当前组、轮次、批次和节点状态。发生进程或通信故障时，结束本次任务的进程组，从最近已核验的整轮检查点恢复。显存不足时先减小每卡微批次，保留名义 batch 288。故障卡、被占用卡和缺失节点会让队列等待 24 卡重新齐备。训练状态、故障和恢复动作分别见 `serial-training/status.json`、`serial-training/events.jsonl` 和 `serial-training/attempts/`。 [串行调度入口](../tools/pbiomon_serial_train.py)
+
+### 2026-12-06 A 组完成
+
+A 组在 image1、image2、image3 各用 8 张卡完成 20 轮。20 份轮末测试回执和 1,800 条训练 loss 记录已核验。第 20 轮评估了冻结测试集的 145,265 张图、159,237 个目标，Precision 为 0.44283，Recall 为 0.23687，mAP50 为 0.21070，mAP50-95 为 0.13689。整轮 Box、Cls、DFL loss 分别为 0.60173、0.30437、0.96346。
+
+最终权重位于 `serial-training/runs/65f4d625ec89017c/A/weights/`。最终测试回执、`last.pt` 和 `best.pt` 对应同一 SHA256 `90b5cd1f5cb581bcd85ff318473a851a4a728a1bd1c57124e40b11e73b6b171d`。第 4 轮的检查点保留在本组 `continuations/epoch-000004/last.pt`。
+
+07:07:38，A 组在三台机器上的任务均以退出码 0 结束。队列核验 A 组结果后，于 07:08:07 发起 B 组 `B-4799da84d902`，使用同一版数据、三台各 8 张卡、全局 batch 288。
+
+B 组于 07:09:38 开始第 1 轮，07:10:11 写入第 50 步 loss。以 CUDA 进程和显卡 UUID 核对，24 个全局 rank 分别使用三台机器的 24 张卡。
