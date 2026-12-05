@@ -2,11 +2,13 @@
 """Run a pinned Pbiomon comparison and resume from an intact epoch checkpoint."""
 
 import argparse
-import gc
+import csv
 import datetime as dt
 import fcntl
+import gc
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +18,9 @@ import time
 
 
 TRAIN_IMAGE_SIZE = 640
+TRAIN_REPORT_INTERVAL = 50
+TEST_BATCH_PER_GPU = 8
+DETECTION_METRICS = ("metrics/precision(B)", "metrics/recall(B)", "metrics/mAP50(B)", "metrics/mAP50-95(B)")
 
 
 def compact_training_video_settings():
@@ -149,6 +154,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     purpose = experiment["purpose"]
     options = experiment["training"]
     external = args.ddp_worker and "local_gpus" in options
+    report_test_each_epoch = external and purpose == "comparison" and set(counts) == {"train", "test"}
     gpus = options.get("gpus", 1)
     local_gpus = options["local_gpus"] if external else gpus
     batch = int(os.environ.get("PBIO_GLOBAL_BATCH", options["batch"])) if external else options["batch"]
@@ -210,6 +216,11 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self.world_size = gpus
+
+            def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
+                if mode == "val" and report_test_each_epoch:
+                    batch_size = min(batch_size, TEST_BATCH_PER_GPU)
+                return super().get_dataloader(dataset_path, batch_size, rank, mode)
 
             def _setup_ddp(self):
                 # LOCAL_RANK addresses the local CUDA mask, RANK the global NCCL group.
@@ -314,12 +325,85 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             "scaler": trainer.scaler.state_dict(), "resumed_at": dt.datetime.now().astimezone().isoformat(),
         })
 
+    def write_test_report(trainer, epoch, metrics, checkpoint_digest):
+        if not leader:
+            return
+        if metrics is None:
+            raise ValueError(f"Missing held-out test metrics at epoch {epoch}")
+        scores = {key: float(metrics[key]) for key in DETECTION_METRICS}
+        if not all(map(math.isfinite, scores.values())):
+            raise ValueError(f"Non-finite held-out test metrics at epoch {epoch}")
+        reports = run / "epoch-test-metrics"
+        reports.mkdir(exist_ok=True)
+        result = {"strategy": args.strategy, "epoch": epoch, "split": "test", "images": counts["test"],
+                  "experiment_sha256": experiment_digest, "dataset_receipt_sha256": spec["sha256"],
+                  "checkpoint_sha256": checkpoint_digest, "world_size": gpus,
+                  "batch_per_gpu": trainer.test_loader.batch_size, "metrics": scores,
+                  "at": dt.datetime.now().astimezone().isoformat()}
+        write_json(reports / f"epoch-{epoch:06d}.json", result)
+        print("Pbiomon test metrics " + json.dumps(result, ensure_ascii=False), flush=True)
+
+    def evaluate_for_report(trainer):
+        # Keep intermediate test results out of checkpoint selection and early stopping.
+        best_fitness = trainer.best_fitness
+        try:
+            trainer._clear_memory(0.5)
+            metrics, _ = trainer.validate()
+            return metrics
+        finally:
+            trainer.best_fitness = best_fitness
+
+    def report_completed_epoch(trainer):
+        epoch = trainer.epoch + 1
+        if epoch < options["epochs"]:
+            metrics = evaluate_for_report(trainer)
+            if leader:
+                receipt = run / "continuations" / f"epoch-{epoch:06d}" / "receipt.json"
+                write_test_report(trainer, epoch, metrics, json.loads(receipt.read_bytes())["checkpoint_sha256"])
+        elif leader:
+            write_test_report(trainer, epoch, trainer.metrics, checksum(trainer.last))
+
+    def report_resumed_checkpoint(trainer):
+        if not args.resume:
+            return
+        completed = previous["completed_epochs"]
+        path = run / "epoch-test-metrics" / f"epoch-{completed:06d}.json"
+        existing = json.loads(path.read_bytes()) if leader and path.is_file() else {}
+        already_reported = [existing.get("checkpoint_sha256") == previous["checkpoint_sha256"]]
+        torch.distributed.broadcast_object_list(already_reported, src=0)
+        if already_reported[0]:
+            return
+        with (checkpoint.parent / "results.csv").open(newline="") as stream:
+            last_epoch = list(csv.DictReader(stream, skipinitialspace=True))[-1]
+        # The validator needs loss names and tensor shapes before the first resumed batch.
+        loss_items = {key.removeprefix("train/"): torch.tensor(float(value), device=trainer.device)
+                      for key, value in last_epoch.items() if key.startswith("train/")}
+        if int(last_epoch["epoch"]) != completed or not loss_items:
+            raise ValueError("The resumed checkpoint has no matching training loss record")
+        original_epoch = getattr(trainer, "epoch", None)
+        original_loss = trainer.loss
+        original_loss_items = getattr(trainer, "loss_items", None)
+        trainer.epoch = completed - 1
+        trainer.loss_items = loss_items
+        trainer.loss = sum(loss_items.values())
+        try:
+            metrics = evaluate_for_report(trainer)
+        finally:
+            trainer.epoch = original_epoch if original_epoch is not None else completed - 1
+            trainer.loss = original_loss
+            trainer.loss_items = original_loss_items
+        write_test_report(trainer, completed, metrics, previous["checkpoint_sha256"])
+
     model.add_callback("on_train_start", check_loaded)
     model.add_callback("on_train_start", mark_resume)
     model.add_callback("on_model_save", save_continuation)
+    if report_test_each_epoch:
+        model.add_callback("on_train_start", report_resumed_checkpoint)
+        model.add_callback("on_fit_epoch_end", report_completed_epoch)
     if external and leader:
         progress_path = Path(os.environ["PBIO_TRAIN_PROGRESS"])
-        phase, batches, last_event = "initializing", 0, 0.0
+        phase, batches, epoch_step, last_event = "initializing", 0, 0, 0.0
+        latest_training_metrics = None
 
         def progress(trainer=None, *, force=False):
             nonlocal last_event
@@ -329,17 +413,33 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 write_json(progress_path, {
                     "phase": phase, "epoch": getattr(trainer, "epoch", -1) + 1,
                     "batches": batches, "world_size": gpus, "batch": batch,
+                    "training_metrics": latest_training_metrics,
                     "at": dt.datetime.now().astimezone().isoformat(),
                 })
 
         def count_batch(trainer):
-            nonlocal batches
+            nonlocal batches, epoch_step, latest_training_metrics
             batches += 1
-            progress(trainer)
+            epoch_step += 1
+            due = epoch_step % TRAIN_REPORT_INTERVAL == 0
+            if due:
+                latest_training_metrics = {
+                    "strategy": args.strategy, "epoch": trainer.epoch + 1,
+                    "epoch_step": epoch_step, "steps_per_epoch": len(trainer.train_loader),
+                    "batch": batch, "losses": trainer.label_loss_items(trainer.tloss),
+                    "at": dt.datetime.now().astimezone().isoformat(),
+                }
+                encoded = json.dumps(latest_training_metrics, ensure_ascii=False)
+                with progress_path.with_name("training-metrics.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(encoded + "\n")
+                print("Pbiomon training metrics " + encoded, flush=True)
+            progress(trainer, force=due)
 
         def begin_epoch(trainer):
-            nonlocal phase
+            nonlocal phase, epoch_step, latest_training_metrics
             phase = "training"
+            epoch_step = 0
+            latest_training_metrics = None
             progress(trainer, force=True)
 
         def begin_evaluation(_validator):
