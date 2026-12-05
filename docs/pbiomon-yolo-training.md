@@ -570,12 +570,12 @@ python3 tools/pbiomon_classes.py extend \
 
 ## 24 卡串行对照
 
-混合数据版 `small-class-mixed-20261204-202519` 的划分清单如下。视频按入集帧数统计，最终数量以冻结和加载回执为准。
+混合数据版 `small-class-mixed-20261204-202519` 已通过冻结、YOLO 加载和三机副本验收。以下为实际入集数，视频按帧统计。冻结回执的 SHA256 为 `383cdae7e225142eac451faea01ca436ca7bcbfaa141ef0905d54a2c949d0b15`。
 
 | 划分 | 旧库照片 | 新库照片 | 新库视频帧 | 合计 |
 | --- | ---: | ---: | ---: | ---: |
-| 训练 | 522,403 | 165,097 | 620,398 | 1,307,898 |
-| 测试 | 58,044 | 7,294 | 79,984 | 145,322 |
+| 训练 | 522,403 | 165,097 | 619,633 | 1,307,133 |
+| 测试 | 58,044 | 7,294 | 79,927 | 145,265 |
 
 由 image2 上的串行队列等待 `data-loader-verification.json`。冻结回执、实际加载数量和标签缓存摘要核验后，把同一数据版同步至 image1、image3。三台训练机从本机盘读取，视频只分发入集帧。启用万兆通路时，NCCL 固定走 `ens6f0np0`，训练机间的控制连接使用各自的管理口。
 
@@ -591,6 +591,15 @@ image0 向 image2 交接归档包时，管理口传递目录和分片清单。�
 | B | 官方 YOLO11m COCO 权重 | 24 | 同 A |
 | C | 官方 YOLO26m COCO 权重 | 24 | 同 A |
 
-每台 8 张 T4，初始每卡 batch 为 4，全局 batch 为 96。每组排队时复查 GPU 计算占用和当次驱动的不可纠正 ECC。当前组全部进程退出且最终权重摘要通过核对后，启动下一组。训练结束的测试指标保存在各组 `results.csv` 和队列的 `comparison-results.json`。
+每台 8 张 T4。三组正式训练每卡 batch 为 12，全局 batch 为 288，名义 batch 为 `nbs=288`。第 11 轮起关闭 Mosaic。每组排队时复查 GPU 计算占用和当次驱动的不可纠正 ECC。当前组在三台机器上的训练进程均退出且最终权重摘要通过核对后，启动下一组。
 
-队列每 30 秒记录当前组、轮次、批次和节点状态。发生进程或通信故障时，结束本次任务的进程组，从最近已核验的整轮检查点恢复。显存不足时先减小每卡微批次，以 96 为梯度累积目标。故障卡、被占用卡和缺失节点会让队列等待 24 卡重新齐备。训练状态、故障和恢复动作分别见 `serial-training/status.json`、`serial-training/events.jsonl` 和 `serial-training/attempts/`。 [串行调度入口](../tools/pbiomon_serial_train.py)
+原始训练日志 `training-metrics.jsonl` 每 50 步写入当前轮的累计 Box、Cls 和 DFL loss。每轮结束使用同一冻结测试集，三台各 8 张卡、每卡测试 batch 为 8。Precision、Recall、mAP50、mAP50-95 和对应检查点摘要写入各组 `epoch-test-metrics/epoch-*.json`。最后一轮的测试结果也写入各组 `results.csv` 和队列的 `comparison-results.json`。
+
+在 image2 上用以下命令持续查看。训练每 200 步追加一行，测试每轮追加一行。已经显示的行可在终端回看，重新打开时会列出已完成轮次的测试记录。
+
+```bash
+cd /mnt/data2/pbiomon-training-v1/small-class-mixed-20261204-202519/serial-training/observations-65f4d625ec89017c
+python3 -B -u show_training_metrics.py --follow
+```
+
+队列每 30 秒记录当前组、轮次、批次和节点状态。发生进程或通信故障时，结束本次任务的进程组，从最近已核验的整轮检查点恢复。显存不足时先减小每卡微批次，保留名义 batch 288。故障卡、被占用卡和缺失节点会让队列等待 24 卡重新齐备。训练状态、故障和恢复动作分别见 `serial-training/status.json`、`serial-training/events.jsonl` 和 `serial-training/attempts/`。 [串行调度入口](../tools/pbiomon_serial_train.py)
