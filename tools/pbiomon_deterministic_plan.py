@@ -262,6 +262,7 @@ def scan_archive_deterministic(
     video_refs,
     *,
     video_interval_ms=DEFAULT_VIDEO_INTERVAL_MS,
+    excluded_media_shas=None,
     excluded_stream=None,
 ):
     """Scan done archive resources from SQLite using strict deterministic rules only.
@@ -272,6 +273,7 @@ def scan_archive_deterministic(
     - Mixed-space duplicate boxes (raw_65536 + canvas_600x440 on same animal) excluded.
     - Video frames sampled to 1 frame per `video_interval_ms`.
     """
+    excluded_media_shas = set(excluded_media_shas or ())
     db_uri = (archive / "state/state.sqlite").resolve().as_uri() + "?mode=ro"
     counts = Counter()
     resources = {}  # (type, resource_id) -> approval dict (before split/dedup)
@@ -327,6 +329,12 @@ def scan_archive_deterministic(
                 counts[f"{kind}:excluded:media_missing"] += 1
                 if excluded_stream:
                     emit(excluded_stream, {"resource_key": key, "frame_id": None, "status": "media_missing"})
+                continue
+            if sha in excluded_media_shas:
+                counts[f"{kind}:excluded:source_media_integrity_or_decode_failed"] += 1
+                if excluded_stream:
+                    emit(excluded_stream, {"resource_key": key, "frame_id": None,
+                                           "status": "source_media_integrity_or_decode_failed"})
                 continue
 
             meta = bundle["resource"]
@@ -855,6 +863,14 @@ def build_plan(args, output):
     legacy, photo_overlaps, legacy_excluded = load_legacy_candidates(
         args.legacy_partitions, args.legacy_registry, args.legacy_test,
     )
+    excluded_media_shas = set()
+    corrupted_path = getattr(args, "exclude_media_sha_json", None)
+    if corrupted_path is not None:
+        raw_corrupted = json.loads(corrupted_path.read_bytes())
+        if isinstance(raw_corrupted, dict):
+            excluded_media_shas.update(raw_corrupted.keys())
+        elif isinstance(raw_corrupted, list):
+            excluded_media_shas.update(raw_corrupted)
 
     dispositions_path = output / "review-dispositions.jsonl.gz"
     with gzip.open(dispositions_path, "xt", encoding="utf-8", compresslevel=1) as excluded_stream:
@@ -862,6 +878,7 @@ def build_plan(args, output):
             args.archive,
             video_refs,
             video_interval_ms=args.video_interval_ms,
+            excluded_media_shas=excluded_media_shas,
             excluded_stream=excluded_stream,
         )
         (
@@ -944,6 +961,8 @@ def main():
                         help="Minimum interval between kept video frames in ms (default 1000 = 1 FPS; 0 disables)")
     parser.add_argument("--keep-legacy-filename-overlap", action="store_true",
                         help="Keep archive photos even when their filename matches an included legacy photo")
+    parser.add_argument("--exclude-media-sha-json", type=Path,
+                        help="Optional JSON object or list of corrupted/unreadable media SHA256 digests to exclude")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
