@@ -68,10 +68,14 @@ class FullReviewTests(unittest.TestCase):
             "three": Group(3, Counter(fox=3, fawn=3)),
         }
         chosen, report = choose_test_groups(groups, {}, 1000)
-        self.assertEqual(chosen, {"large", "small"})
+        # "three" stays in train because fawn has <= 3 images; "large" (30/35 = 85.7%)
+        # stays in train because it exceeds the default max_test_ratio=0.20 cap (7).
+        self.assertEqual(chosen, {"small"})
         self.assertEqual(report["training_only_classes_up_to_three_images"], 1)
+        self.assertEqual(report["oversized_groups_kept_in_train"], 1)
         by_class = {row["class"]: row for row in report["class_counts"]}
         self.assertEqual(by_class["fawn"], {"class": "fawn", "total": 3, "test_target": 0, "test": 0, "train": 3})
+        self.assertEqual(by_class["fox"], {"class": "fox", "total": 35, "test_target": 4, "test": 2, "train": 33})
 
     def test_small_class_selector_holds_an_exposed_connected_capture_group_out_of_test(self):
         fox = ("fox", "无法区分", "成体")

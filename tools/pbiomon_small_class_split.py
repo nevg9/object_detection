@@ -2,6 +2,9 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+import math
+
+DEFAULT_MAX_TEST_RATIO = 0.20
 
 
 @dataclass
@@ -14,15 +17,44 @@ def small_classes(frame):
     return {(box["species"], box["gender"], box["age"]) for box in frame["boxes"]}
 
 
-def choose_test_groups(groups, historical_class_images, historical_images, blocked=(), *, cohorts=None, cohort_budgets=None):
+def _max_allowed_test(total, max_test_ratio):
+    return max(1, int(total * max_test_ratio + 1e-12))
+
+
+def choose_test_groups(
+    groups,
+    historical_class_images,
+    historical_images,
+    blocked=(),
+    *,
+    cohorts=None,
+    cohort_budgets=None,
+    max_test_ratio=DEFAULT_MAX_TEST_RATIO,
+):
     """Aim for a 90/10 image split while covering testable classes and preserving groups."""
+    if not (isinstance(max_test_ratio, (int, float)) and not isinstance(max_test_ratio, bool)
+            and math.isfinite(max_test_ratio) and 0.0 < max_test_ratio <= 1.0):
+        raise ValueError(f"max_test_ratio must be in (0, 1], got {max_test_ratio!r}")
     blocked = set(blocked)
     totals = Counter(historical_class_images)
     for group in groups.values():
         totals.update(group.class_images)
     training_only = {name for name, count in totals.items() if count <= 3}
     limited_groups = {key for key, group in groups.items() if training_only.intersection(group.class_images)}
-    available = sorted(set(groups) - blocked - limited_groups)
+    max_allowed = {name: _max_allowed_test(count, max_test_ratio) for name, count in totals.items()}
+    candidate_pool = set(groups) - blocked - limited_groups
+    oversized_groups = set()
+    capped_classes = set()
+    for key in candidate_pool:
+        group = groups[key]
+        exceeded = [
+            name for name, count in group.class_images.items()
+            if count > max_allowed[name] or count >= totals[name]
+        ]
+        if exceeded:
+            oversized_groups.add(key)
+            capped_classes.update(exceeded)
+    available = sorted(candidate_pool - oversized_groups)
     by_class = defaultdict(list)
     for key in available:
         for name in groups[key].class_images:
@@ -46,7 +78,12 @@ def choose_test_groups(groups, historical_class_images, historical_images, block
             cohort = cohorts[key]
             if cohort_sizes[cohort] + group.images > cohort_budgets[cohort]:
                 return False
-        if any(tested[name] + count >= totals[name] for name, count in group.class_images.items()):
+        exceeded = [
+            name for name, count in group.class_images.items()
+            if tested[name] + count > max_allowed[name] or tested[name] + count >= totals[name]
+        ]
+        if exceeded:
+            capped_classes.update(exceeded)
             return False
         selected.add(key)
         used += group.images
@@ -55,31 +92,52 @@ def choose_test_groups(groups, historical_class_images, historical_images, block
         tested.update(group.class_images)
         return True
 
-    # Choose a compact group for initial class coverage before spending the budget
-    # on well-represented classes. The later passes use the stable group keys.
+    # Pass 1: choose a compact group for initial class coverage before spending the budget
+    # on well-represented classes.
     for name in order:
         if not tested[name]:
-            for key in sorted(by_class[name], key=lambda key: (groups[key].images, key)):
+            for key in sorted(by_class[name], key=lambda k: (groups[k].images, k)):
                 if reserve(key):
                     break
+    # Pass 2: move each testable class closer to its 10% target, smallest groups first,
+    # rejecting negative overshoot away from the target.
     for name in order:
-        for key in by_class[name]:
+        if tested[name] >= targets[name] or used >= budget:
+            continue
+        for key in sorted(by_class[name], key=lambda k: (groups[k].class_images[name], groups[k].images, k)):
             if tested[name] >= targets[name] or used >= budget:
                 break
+            if key in selected:
+                continue
+            count = groups[key].class_images[name]
+            if abs((tested[name] + count) - targets[name]) >= abs(tested[name] - targets[name]):
+                continue
             reserve(key)
-    for key in available:
+    # Pass 3: fill remaining global 10% budget with smallest groups first while respecting
+    # every class's max_test_ratio cap.
+    for key in sorted(available, key=lambda k: (groups[k].images, k)):
         if used >= budget:
             break
         reserve(key)
 
+    max_observed_ratio = max(
+        (tested[name] / totals[name] for name in totals if totals[name] > 0),
+        default=0.0,
+    )
+    inverted_classes = sum(1 for name in totals if tested[name] > totals[name] - tested[name])
     report = {
         "capture_groups": len(groups), "reserved_capture_groups": len(selected),
         "train_exposure_blocked_groups": len(blocked), "groups_with_training_only_classes": len(limited_groups),
+        "oversized_groups_kept_in_train": len(oversized_groups),
         "training_only_classes_up_to_three_images": len(training_only), "target_test_images": budget,
-        "reserved_candidate_images": used, "test_image_shortfall": budget-used,
+        "reserved_candidate_images": used, "test_image_shortfall": budget - used,
         "classes_with_eligible_test_groups": len(by_class), "test_classes": len(tested),
+        "max_test_ratio": max_test_ratio,
+        "classes_protected_by_max_test_ratio": len(capped_classes),
+        "max_observed_test_ratio": round(max_observed_ratio, 6),
+        "inverted_classes_test_gt_train": inverted_classes,
         "class_counts": [{"class": name, "total": totals[name], "test_target": targets.get(name, 0),
-                          "test": tested[name], "train": totals[name]-tested[name]} for name in sorted(totals)],
+                          "test": tested[name], "train": totals[name] - tested[name]} for name in sorted(totals)],
     }
     if cohort_budgets is not None:
         report["test_target_by_source"] = cohort_budgets
@@ -96,7 +154,7 @@ def identities(sha, capture, displays):
 
 
 def partition(entries, frames, capture, displays, previous_train, historical_class_images,
-              historical_images, overlaps, near):
+              historical_images, overlaps, near, *, max_test_ratio=DEFAULT_MAX_TEST_RATIO):
     # Join originals, confirmed capture links and identical photos, including links
     # that span more than two resources. Different captures can share a station.
     owners = {}
@@ -133,6 +191,8 @@ def partition(entries, frames, capture, displays, previous_train, historical_cla
         for frame in frames[key].values():
             group.images += 1
             group.class_images.update(small_classes(frame))
-    selected, report = choose_test_groups(groups, historical_class_images, historical_images, blocked)
+    selected, report = choose_test_groups(
+        groups, historical_class_images, historical_images, blocked, max_test_ratio=max_test_ratio,
+    )
     names = {key: root(key) for key in parents}
     return names, selected, report

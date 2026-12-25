@@ -36,6 +36,7 @@ ENV/
 *.sublime-project
 *.txt
 *.json
+!/process_data/pbiomon_species_canonical.json
 *.csv
 *.log.*
 *epoch_*

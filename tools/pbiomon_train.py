@@ -169,6 +169,7 @@ def extract_validator_bucket_metrics(validator, train_class_counts):
 
 
 def compute_head_bias_health(model, train_class_counts, *, legacy_class_count=1167,
+                             added_class_ids=None,
                              collapse_threshold=BIAS_COLLAPSE_WARNING_THRESHOLD):
     import torch
 
@@ -192,7 +193,11 @@ def compute_head_bias_health(model, train_class_counts, *, legacy_class_count=11
         "train_51_200": [i for i in range(nc) if 51 <= int(train_class_counts.get(str(i), 0)) <= 200],
         "train_gt10k": [i for i in range(nc) if int(train_class_counts.get(str(i), 0)) > 10000],
     }
-    if nc > legacy_class_count:
+    if added_class_ids is not None:
+        valid_added = sorted(int(i) for i in added_class_ids if 0 <= int(i) < nc)
+        if valid_added:
+            groups["added_classes"] = valid_added
+    elif nc > legacy_class_count:
         groups["added_classes"] = list(range(legacy_class_count, nc))
 
     stats = {}
@@ -310,7 +315,8 @@ def restore_outputs(run, checkpoint, previous):
         temporary.replace(target)
 
 
-def preserve_legacy_head(model, weights, old_count, new_count, *, new_weight_std=0.01, seed=0):
+def preserve_legacy_head(model, weights, old_count, new_count, *, new_weight_std=0.01, seed=0,
+                         target_to_legacy=None):
     import torch
     from ultralytics.nn.modules.head import Detect
 
@@ -322,6 +328,15 @@ def preserve_legacy_head(model, weights, old_count, new_count, *, new_weight_std
         or len(original.cv3) != len(expanded.cv3)
     ):
         raise ValueError("Strategy A needs a compatible YOLO11m detection head")
+    if target_to_legacy is not None:
+        mapping = {}
+        for dst, src in target_to_legacy.items():
+            dst_i, src_i = int(dst), int(src)
+            if not (0 <= dst_i < new_count and 0 <= src_i < old_count):
+                raise ValueError(f"Strategy A legacy mapping out of range: {dst_i} <- {src_i}")
+            mapping[dst_i] = src_i
+    else:
+        mapping = None
     generator = torch.Generator()
     generator.manual_seed(int(seed))
     with torch.no_grad():
@@ -330,26 +345,46 @@ def preserve_legacy_head(model, weights, old_count, new_count, *, new_weight_std
             if (
                 not isinstance(old_out, torch.nn.Conv2d)
                 or not isinstance(new_out, torch.nn.Conv2d)
-                or old_out.weight.shape != new_out.weight[:old_count].shape
+                or old_out.weight.shape[1:] != new_out.weight.shape[1:]
+                or old_out.weight.shape[0] != old_count or new_out.weight.shape[0] != new_count
                 or old_out.bias is None or new_out.bias is None
-                or old_out.bias.shape != new_out.bias[:old_count].shape
+                or old_out.bias.shape[0] != old_count or new_out.bias.shape[0] != new_count
             ):
                 raise ValueError("Strategy A classification output cannot be expanded in place")
-            new_out.weight[:old_count].copy_(old_out.weight)
-            new_out.bias[:old_count].copy_(old_out.bias)
-            if new_count > old_count:
-                # Keep newly added head slices calm at step 0 so random logits do not shock legacy classes.
-                added_w = torch.empty(
-                    new_out.weight[old_count:].shape, dtype=torch.float32
+            legacy_bias_prior = float(old_out.bias.detach().float().mean().item())
+            if mapping is None:
+                if new_count < old_count:
+                    raise ValueError("Strategy A in-place expansion cannot shrink class count without target_to_legacy")
+                new_out.weight[:old_count].copy_(old_out.weight)
+                new_out.bias[:old_count].copy_(old_out.bias)
+                if new_count > old_count:
+                    # Keep newly added head slices calm at step 0 so random logits do not shock legacy classes.
+                    added_w = torch.empty(
+                        new_out.weight[old_count:].shape, dtype=torch.float32
+                    ).normal_(0.0, float(new_weight_std), generator=generator)
+                    new_out.weight[old_count:].copy_(added_w.to(device=new_out.weight.device, dtype=new_out.weight.dtype))
+                    new_out.bias[old_count:].fill_(legacy_bias_prior)
+                if not (
+                    torch.equal(new_out.weight[:old_count], old_out.weight)
+                    and torch.equal(new_out.bias[:old_count], old_out.bias)
+                ):
+                    raise ValueError("Strategy A legacy class weights failed transfer verification")
+            else:
+                # Initialize all new channels calmly first, then transfer every mapped legacy channel exactly.
+                fresh_w = torch.empty(
+                    new_out.weight.shape, dtype=torch.float32
                 ).normal_(0.0, float(new_weight_std), generator=generator)
-                new_out.weight[old_count:].copy_(added_w.to(device=new_out.weight.device, dtype=new_out.weight.dtype))
-                legacy_bias_prior = float(old_out.bias.detach().float().mean().item())
-                new_out.bias[old_count:].fill_(legacy_bias_prior)
-            if not (
-                torch.equal(new_out.weight[:old_count], old_out.weight)
-                and torch.equal(new_out.bias[:old_count], old_out.bias)
-            ):
-                raise ValueError("Strategy A legacy class weights failed transfer verification")
+                new_out.weight.copy_(fresh_w.to(device=new_out.weight.device, dtype=new_out.weight.dtype))
+                new_out.bias.fill_(legacy_bias_prior)
+                for dst_i, src_i in sorted(mapping.items()):
+                    new_out.weight[dst_i].copy_(old_out.weight[src_i])
+                    new_out.bias[dst_i].copy_(old_out.bias[src_i])
+                for dst_i, src_i in sorted(mapping.items()):
+                    if not (
+                        torch.equal(new_out.weight[dst_i], old_out.weight[src_i])
+                        and torch.equal(new_out.bias[dst_i], old_out.bias[src_i])
+                    ):
+                        raise ValueError(f"Strategy A mapped legacy class failed transfer verification: {dst_i} <- {src_i}")
     return len(original.cv3)
 
 
@@ -413,10 +448,14 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         names = dict(enumerate(names))
     if sorted(names) != list(range(len(names))):
         raise ValueError("Dataset class IDs must be contiguous")
+    registry = None
+    added_class_ids = None
     if purpose == "comparison":
         registry = json.loads(data.with_name("classes.json").read_bytes())
         if [(row["id"], row["name"]) for row in registry] != sorted(names.items()):
             raise ValueError("Class registry and dataset YAML disagree")
+        if registry and any("source_legacy_id" in row for row in registry):
+            added_class_ids = [int(row["id"]) for row in registry if row.get("source_legacy_id") is None]
 
     expected_train_count = counts["train"]
     effective_data = data
@@ -490,19 +529,48 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         model = YOLO(str(initial), task="detect")
         if args.strategy == "A":
             old_names = model.names
-            if any(names.get(index) != name for index, name in old_names.items()):
-                raise ValueError("Strategy A requires all original class IDs and names")
-            if len(names) > len(old_names):
+            has_explicit_mapping = bool(registry) and any("source_legacy_id" in row for row in registry)
+            if has_explicit_mapping:
+                target_to_legacy = {}
+                for row in registry:
+                    src_id = row.get("source_legacy_id")
+                    if src_id is None:
+                        continue
+                    src_id = int(src_id)
+                    if src_id not in old_names:
+                        raise ValueError(f"Strategy A source_legacy_id {src_id} absent from initial checkpoint")
+                    expected_old_name = row.get("source_legacy_name")
+                    if expected_old_name is not None and old_names[src_id] != expected_old_name:
+                        raise ValueError(
+                            f"Strategy A source_legacy_name mismatch for {src_id}: "
+                            f"registry expects {expected_old_name!r}, checkpoint has {old_names[src_id]!r}"
+                        )
+                    target_to_legacy[int(row["id"])] = src_id
+                needs_head_transfer = (
+                    len(names) != len(old_names)
+                    or target_to_legacy != {i: i for i in range(len(old_names))}
+                )
+            else:
+                target_to_legacy = None
+                if any(names.get(index) != name for index, name in old_names.items()):
+                    raise ValueError("Strategy A requires all original class IDs and names")
+                needs_head_transfer = len(names) > len(old_names)
+            if needs_head_transfer:
                 class ExpandedDetectionTrainer(trainer_type or DetectionTrainer):
                     def get_model(self, cfg=None, weights=None, verbose=True):
                         target = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
                         levels = preserve_legacy_head(
-                            target, weights, len(old_names), len(names), seed=options["seed"]
+                            target, weights, len(old_names), len(names),
+                            seed=options["seed"], target_to_legacy=target_to_legacy,
                         )
                         if leader:
+                            inherited = len(target_to_legacy) if target_to_legacy is not None else len(old_names)
                             write_json(run / "head-transfer.json", {
                                 "legacy_classes": len(old_names), "total_classes": len(names),
-                                "added_classes": len(names) - len(old_names), "verified_head_levels": levels,
+                                "inherited_legacy_classes": inherited,
+                                "added_classes": len(names) - inherited,
+                                "mapping_mode": "source_legacy_id" if target_to_legacy is not None else "prefix_identity",
+                                "verified_head_levels": levels,
                                 "new_weight_std": 0.01,
                             })
                         return target
@@ -611,7 +679,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         bucket_metrics = extract_validator_bucket_metrics(getattr(trainer, "validator", None), train_class_counts)
         eval_model = getattr(getattr(trainer, "ema", None), "ema", None) or getattr(trainer, "model", None)
         bias_health = (
-            compute_head_bias_health(eval_model, train_class_counts)
+            compute_head_bias_health(eval_model, train_class_counts, added_class_ids=added_class_ids)
             if eval_model is not None and train_class_counts else None
         )
         reports = run / "epoch-test-metrics"

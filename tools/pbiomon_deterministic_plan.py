@@ -21,7 +21,8 @@ from pbiomon_freeze_dataset import (
 )
 from pbiomon_legacy_partitions import emit, photo_keys, records
 from pbiomon_mixed_split import ConnectedGroups
-from pbiomon_small_class_split import Group, choose_test_groups, small_classes
+from pbiomon_small_class_split import DEFAULT_MAX_TEST_RATIO, Group, choose_test_groups, small_classes
+from pbiomon_species_canonical import DEFAULT_CANONICAL_CONFIG, load_canonical_rules
 from pbiomon_sync import annotation_bundle, digest as bundle_digest, resource_key
 from pbiomon_train import check_file, checksum, local_child, write_json
 
@@ -263,6 +264,7 @@ def scan_archive_deterministic(
     *,
     video_interval_ms=DEFAULT_VIDEO_INTERVAL_MS,
     excluded_media_shas=None,
+    canonical_rules=None,
     excluded_stream=None,
 ):
     """Scan done archive resources from SQLite using strict deterministic rules only.
@@ -387,6 +389,7 @@ def scan_archive_deterministic(
 
                 resolved_boxes = []
                 fail_reason = None
+                had_excluded_species = False
                 for sid, sname, boxes, attrs in parsed_annos:
                     for bidx, raw_box in enumerate(boxes):
                         try:
@@ -394,6 +397,17 @@ def scan_archive_deterministic(
                         except ValueError as err:
                             fail_reason = str(err)
                             break
+                        if canonical_rules is not None:
+                            canon_tuple, _ = canonical_rules.resolve_class_tuple(
+                                sname, gender, age, source_name=filename,
+                            )
+                            if canon_tuple is None:
+                                had_excluded_species = True
+                                counts["PHOTO:box_excluded:non_target_species"] += 1
+                                continue
+                            box_species, gender, age = canon_tuple
+                        else:
+                            box_species = sname
                         try:
                             space, xyxy = resolve_box_space(raw_box, "PHOTO", tuple(display_size), photo_geometry)
                         except BoxGeometryError as err:
@@ -401,7 +415,7 @@ def scan_archive_deterministic(
                             break
                         resolved_boxes.append({
                             "species_id": sid,
-                            "species": sname,
+                            "species": box_species,
                             "box_index": bidx,
                             "gender": gender,
                             "age": age,
@@ -416,7 +430,7 @@ def scan_archive_deterministic(
                 if not fail_reason and has_mixed_space_duplicate_boxes(resolved_boxes):
                     fail_reason = "mixed_space_duplicate_boxes"
                 if fail_reason or not resolved_boxes:
-                    reason = fail_reason or "no_valid_boxes"
+                    reason = fail_reason or ("excluded_non_target_species" if had_excluded_species else "no_valid_boxes")
                     counts[f"PHOTO:excluded:{reason}"] += 1
                     if excluded_stream:
                         emit(excluded_stream, {"resource_key": key, "frame_id": None, "status": reason})
@@ -461,6 +475,7 @@ def scan_archive_deterministic(
                     display_size = list(size_tuple)
                     resolved_boxes = []
                     fail_reason = None
+                    had_excluded_species = False
                     source_ts_ms = None
                     for sid, sname, bidx, raw_box, attrs in by_frame[fid]:
                         if source_ts_ms is None and raw_box.get("tsMs") is not None:
@@ -470,6 +485,17 @@ def scan_archive_deterministic(
                         except ValueError as err:
                             fail_reason = str(err)
                             break
+                        if canonical_rules is not None:
+                            canon_tuple, _ = canonical_rules.resolve_class_tuple(
+                                sname, gender, age, source_name=filename,
+                            )
+                            if canon_tuple is None:
+                                had_excluded_species = True
+                                counts["VIDEO:box_excluded:non_target_species"] += 1
+                                continue
+                            box_species, gender, age = canon_tuple
+                        else:
+                            box_species = sname
                         try:
                             space, xyxy = resolve_box_space(raw_box, "VIDEO", size_tuple, None)
                         except BoxGeometryError as err:
@@ -477,7 +503,7 @@ def scan_archive_deterministic(
                             break
                         resolved_boxes.append({
                             "species_id": sid,
-                            "species": sname,
+                            "species": box_species,
                             "box_index": bidx,
                             "gender": gender,
                             "age": age,
@@ -488,7 +514,7 @@ def scan_archive_deterministic(
                             "coordinate_evidence": f"Deterministic decoded frame ({ref_kind}); no detector screening.",
                         })
                     if fail_reason or not resolved_boxes:
-                        reason = fail_reason or "no_valid_boxes"
+                        reason = fail_reason or ("excluded_non_target_species" if had_excluded_species else "no_valid_boxes")
                         counts[f"VIDEO:excluded:{reason}"] += 1
                         continue
                     valid_frames.append({
@@ -527,7 +553,7 @@ def scan_archive_deterministic(
     return resources, archive_filenames, counts, source_run
 
 
-def load_legacy_candidates(legacy_partitions_dir, legacy_registry_path, legacy_test_path):
+def load_legacy_candidates(legacy_partitions_dir, legacy_registry_path, legacy_test_path, *, canonical_rules=None):
     """Load clean legacy candidates that pass the exact training-box check used by freeze."""
     receipt = json.loads((legacy_partitions_dir / "receipt.json").read_bytes())
     if receipt["status"] != "candidate_partitions":
@@ -584,12 +610,24 @@ def load_legacy_candidates(legacy_partitions_dir, legacy_registry_path, legacy_t
         group_id = json.dumps(row["camera_day_from_filename"]) if row["camera_day_from_filename"] else sha
         stem = Path(row["image"]).stem.casefold()
         event = tuple(row["camera_day_from_filename"]) if row["camera_day_from_filename"] else None
-        class_keys = [keys[int(r[0])] for r in row["rows"]]
+        raw_class_keys = [keys[int(r[0])] for r in row["rows"]]
+        if canonical_rules is not None and raw_class_keys:
+            resolved_keys = set()
+            for sp, g, a in raw_class_keys:
+                canon_tuple, _ = canonical_rules.resolve_class_tuple(sp, g, a, source_name=row["image"])
+                if canon_tuple is not None:
+                    resolved_keys.add(canon_tuple)
+            if not resolved_keys:
+                excluded["excluded_non_target_species"] += 1
+                continue
+            class_key_set = resolved_keys
+        else:
+            class_key_set = set(raw_class_keys)
         legacy[sha] = {
             "group_id": group_id,
             "stem": stem,
             "event": event,
-            "class_keys": set(class_keys),
+            "class_keys": class_key_set,
             "is_training_candidate": decision == "training_candidate",
         }
     return legacy, overlaps, excluded
@@ -604,6 +642,7 @@ def deduplicate_and_partition(
     capture_links_path=None,
     photo_identity_dir=None,
     dedup_legacy_overlap=True,
+    max_test_ratio=DEFAULT_MAX_TEST_RATIO,
     excluded_stream=None,
 ):
     """Deduplicate identical archive pictures, optionally drop legacy-covered duplicates, and 90/10 split."""
@@ -807,7 +846,7 @@ def deduplicate_and_partition(
         budgets = {"legacy": legacy_budget, "archive": max(0, budget - legacy_budget)}
 
     selected, report = choose_test_groups(
-        groups, {}, 0, blocked, cohorts=cohorts, cohort_budgets=budgets,
+        groups, {}, 0, blocked, cohorts=cohorts, cohort_budgets=budgets, max_test_ratio=max_test_ratio,
     )
 
     accepted_archive = []
@@ -859,9 +898,16 @@ def deduplicate_and_partition(
 
 
 def build_plan(args, output):
+    canonical_config = getattr(args, "canonical_config", None)
+    canonical_rules = (
+        load_canonical_rules(canonical_config)
+        if canonical_config is not None and not getattr(args, "no_canonical_species", False)
+        else None
+    )
     video_refs = load_video_frame_references(args.decoded, args.prefix, args.segment)
     legacy, photo_overlaps, legacy_excluded = load_legacy_candidates(
         args.legacy_partitions, args.legacy_registry, args.legacy_test,
+        canonical_rules=canonical_rules,
     )
     excluded_media_shas = set()
     corrupted_path = getattr(args, "exclude_media_sha_json", None)
@@ -879,6 +925,7 @@ def build_plan(args, output):
             video_refs,
             video_interval_ms=args.video_interval_ms,
             excluded_media_shas=excluded_media_shas,
+            canonical_rules=canonical_rules,
             excluded_stream=excluded_stream,
         )
         (
@@ -896,6 +943,7 @@ def build_plan(args, output):
             capture_links_path=args.capture_links,
             photo_identity_dir=args.photo_identity,
             dedup_legacy_overlap=not args.keep_legacy_filename_overlap,
+            max_test_ratio=getattr(args, "max_test_ratio", DEFAULT_MAX_TEST_RATIO),
             excluded_stream=excluded_stream,
         )
 
@@ -926,7 +974,8 @@ def build_plan(args, output):
         "source_run": source_run,
         "split_policy": "mixed_legacy_archive_train_test",
         "video_interval_ms": args.video_interval_ms,
-        "species_aliases_enabled": False,
+        "species_aliases_enabled": canonical_rules is not None,
+        "canonical_taxonomy_version": canonical_rules.version if canonical_rules is not None else None,
         "detector_screening_enabled": False,
         "dedup_legacy_overlap": not args.keep_legacy_filename_overlap,
         "counts": dict(archive_split_counts),
@@ -963,6 +1012,12 @@ def main():
                         help="Keep archive photos even when their filename matches an included legacy photo")
     parser.add_argument("--exclude-media-sha-json", type=Path,
                         help="Optional JSON object or list of corrupted/unreadable media SHA256 digests to exclude")
+    parser.add_argument("--max-test-ratio", type=float, default=DEFAULT_MAX_TEST_RATIO,
+                        help="Per-class hard cap on test image share (default 0.20; oversized groups stay in train)")
+    parser.add_argument("--canonical-config", type=Path, default=DEFAULT_CANONICAL_CONFIG,
+                        help="Species 2000 canonical species mapping JSON (default: process_data/pbiomon_species_canonical.json)")
+    parser.add_argument("--no-canonical-species", action="store_true",
+                        help="Disable Species 2000 canonical normalization and keep raw species names")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
