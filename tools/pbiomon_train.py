@@ -784,6 +784,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     if external and leader:
         progress_path = Path(os.environ["PBIO_TRAIN_PROGRESS"])
         phase, batches, epoch_step, last_event = "initializing", 0, 0, 0.0
+        epoch_start_mono, last_report_mono = 0.0, 0.0
         latest_training_metrics = None
 
         def progress(trainer=None, *, force=False):
@@ -799,15 +800,44 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 })
 
         def count_batch(trainer):
-            nonlocal batches, epoch_step, latest_training_metrics
+            nonlocal batches, epoch_step, last_report_mono, latest_training_metrics
             batches += 1
             epoch_step += 1
-            due = epoch_step % TRAIN_REPORT_INTERVAL == 0
+            steps_per_epoch = len(trainer.train_loader)
+            due = (epoch_step % TRAIN_REPORT_INTERVAL == 0) or (epoch_step == steps_per_epoch)
             if due:
+                now_mono = time.monotonic()
+                dt_window = max(now_mono - last_report_mono, 1e-6) if last_report_mono else max(now_mono - epoch_start_mono, 1e-6)
+                last_report_mono = now_mono
+                window_steps = TRAIN_REPORT_INTERVAL if epoch_step % TRAIN_REPORT_INTERVAL == 0 else (epoch_step % TRAIN_REPORT_INTERVAL)
+                steps_per_sec = window_steps / dt_window
+                imgs_per_sec = round(steps_per_sec * batch, 1)
+                eta_sec = round(max(0, steps_per_epoch - epoch_step) / max(steps_per_sec, 1e-6), 1)
+                opt = getattr(trainer, "optimizer", None)
+                lrs = {f"pg{i}": round(float(g["lr"]), 7) for i, g in enumerate(opt.param_groups)} if opt else {}
+                gpu_mem_gb = (
+                    round(torch.cuda.memory_reserved(trainer.device) / 1e9, 2)
+                    if torch.cuda.is_available() and getattr(trainer.device, "type", "") == "cuda"
+                    else None
+                )
+                bias_snap = None
+                if epoch_step % (TRAIN_REPORT_INTERVAL * 4) == 0 and train_class_counts:
+                    health = compute_head_bias_health(
+                        getattr(trainer, "model", None), train_class_counts, added_class_ids=added_class_ids,
+                    )
+                    if health:
+                        bias_snap = {
+                            "train_1_10": (health["groups"].get("train_1_10") or {}).get("mean"),
+                            "added": (health["groups"].get("added_classes") or {}).get("mean"),
+                            "gt10k": (health["groups"].get("train_gt10k") or {}).get("mean"),
+                            "warning": health["collapse_warning"],
+                        }
                 latest_training_metrics = {
                     "strategy": args.strategy, "epoch": trainer.epoch + 1,
-                    "epoch_step": epoch_step, "steps_per_epoch": len(trainer.train_loader),
+                    "epoch_step": epoch_step, "steps_per_epoch": steps_per_epoch,
                     "batch": batch, "losses": trainer.label_loss_items(trainer.tloss),
+                    "lr": lrs, "imgs_per_sec": imgs_per_sec, "eta_epoch_sec": eta_sec,
+                    "gpu_mem_gb": gpu_mem_gb, "head_bias_snapshot": bias_snap,
                     "at": dt.datetime.now().astimezone().isoformat(),
                 }
                 encoded = json.dumps(latest_training_metrics, ensure_ascii=False)
@@ -817,9 +847,11 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             progress(trainer, force=due)
 
         def begin_epoch(trainer):
-            nonlocal phase, epoch_step, latest_training_metrics
+            nonlocal phase, epoch_step, epoch_start_mono, last_report_mono, latest_training_metrics
             phase = "training"
             epoch_step = 0
+            epoch_start_mono = time.monotonic()
+            last_report_mono = epoch_start_mono
             latest_training_metrics = None
             progress(trainer, force=True)
 

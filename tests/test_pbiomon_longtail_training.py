@@ -418,5 +418,67 @@ class TestRareCopyPasteAndPipeline(unittest.TestCase):
             self.assertGreater(gc_receipt["generated_images"], 0)
 
 
+class TestTrainingWatcher(unittest.TestCase):
+    def test_watcher_formats_steps_and_epoch_eval_to_log_file(self):
+        import pbiomon_watch_training as watcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "serial-training"
+            digest = "a" * 64
+            aid = "A-123456789abc"
+            attempt = work / "attempts" / aid
+            run_dir = work / "runs" / digest[:16] / "A"
+            (attempt).mkdir(parents=True)
+            (run_dir / "epoch-test-metrics").mkdir(parents=True)
+            (run_dir / "weights").mkdir(parents=True)
+            write_json(work / "active-attempt.json", {"id": aid, "strategy": "A", "experiment_sha256": digest, "batch": 192})
+
+            step_row = {
+                "strategy": "A", "epoch": 1, "epoch_step": 200, "steps_per_epoch": 3700, "batch": 192,
+                "losses": {"train/box_loss": 1.12, "train/cls_loss": 2.34, "train/dfl_loss": 1.05},
+                "lr": {"pg0": 0.0004, "pg2": 0.0002}, "imgs_per_sec": 310.5, "eta_epoch_sec": 2160.0,
+                "gpu_mem_gb": 9.4,
+                "head_bias_snapshot": {"train_1_10": -6.12, "added": -6.05, "gt10k": -4.2, "warning": False},
+                "at": "2026-12-25T20:00:00+08:00",
+            }
+            (attempt / "training-metrics.jsonl").write_text(json.dumps(step_row) + "\n", encoding="utf-8")
+
+            eval_row = {
+                "strategy": "A", "epoch": 1, "images": 78289, "checkpoint_sha256": "b" * 64,
+                "at": "2026-12-25T20:40:00+08:00",
+                "metrics": {
+                    "metrics/precision(B)": 0.72, "metrics/recall(B)": 0.65,
+                    "metrics/mAP50(B)": 0.68, "metrics/mAP50-95(B)": 0.51,
+                },
+                "bucket_metrics": {
+                    "main_ge10": {"classes": 495, "mAP50-95": 0.53, "recall": 0.66},
+                    "frequent": {"mAP50-95": 0.71, "recall": 0.80},
+                    "common": {"mAP50-95": 0.55, "recall": 0.64},
+                    "rare_10_19": {"mAP50-95": 0.31, "recall": 0.42},
+                    "tail_lt10": {"mAP50-95": 0.19, "recall": 0.25},
+                    "weighted": {"mAP50": 0.79, "mAP50-95": 0.62},
+                },
+                "head_bias_health": {
+                    "collapse_warning": False,
+                    "groups": {
+                        "train_1_10": {"mean": -6.2}, "train_11_50": {"mean": -5.8},
+                        "added_classes": {"mean": -6.0}, "train_gt10k": {"mean": -4.1},
+                    },
+                },
+            }
+            write_json(run_dir / "epoch-test-metrics" / "epoch-000001.json", eval_row)
+            write_json(run_dir / "weights" / "best_main_ge10.json", {"epoch": 1, "checkpoint_sha256": "b" * 64})
+
+            log_file = work / "logs" / "live-progress.log"
+            watcher.watch(work, None, 200, 120, False, log_file)
+            text = log_file.read_text(encoding="utf-8")
+            self.assertIn("[TRAIN A Ep01] | step 200/3700", text)
+            self.assertIn("box_loss=1.1200", text)
+            self.assertIn("bias(1-10)=-6.12[ok]", text)
+            self.assertIn("[VAL A Ep01] 78,289 imgs", text)
+            self.assertIn("NEW BEST (best_main_ge10.pt)", text)
+            self.assertIn("main>=10(495c)=0.5300/0.6600", text)
+
+
 if __name__ == "__main__":
     unittest.main()
