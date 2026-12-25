@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import gzip
 import json
@@ -10,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import random
+import threading
 
 from pbiomon_train import TRAIN_IMAGE_SIZE, check_file, checksum, local_child, write_json
 
@@ -144,8 +146,11 @@ def generate_rare_copypaste(
     chroma_threshold=DEFAULT_CHROMA_THRESHOLD,
     seed=0,
     max_backgrounds_per_modality=5000,
+    workers=None,
 ):
     import cv2
+
+    num_workers = max(1, int(workers if workers is not None else min(16, os.cpu_count() or 4)))
 
     if mask_mode not in ("ellipse_feather", "grabcut"):
         raise ValueError(f"Unsupported mask_mode: {mask_mode}")
@@ -192,33 +197,50 @@ def generate_rare_copypaste(
     rng = random.Random(int(seed))
     rng.shuffle(bg_candidates)
 
-    # Step 2: Classify train background images into day_color / night_ir pools.
-    bg_pools = {DAY_COLOR: [], NIGHT_IR: []}
-    for row in bg_candidates:
-        if all(len(pool) >= max_backgrounds_per_modality for pool in bg_pools.values()):
-            break
+    # Step 2: Classify train background images into day_color / night_ir pools (parallel, deterministic order).
+    def _classify_bg_row(row):
         img_path = local_child(frozen_root, row["image"])
-        img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        flag = (
+            cv2.IMREAD_REDUCED_COLOR_4
+            if img_path.suffix.lower() in (".jpg", ".jpeg") and img_path.stat().st_size > 200_000
+            else cv2.IMREAD_COLOR
+        )
+        img = cv2.imread(str(img_path), flag)
+        if img is None and flag != cv2.IMREAD_COLOR:
+            img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if img is None:
-            continue
+            return None
         mod = classify_modality(img, chroma_threshold=chroma_threshold)
-        if len(bg_pools[mod]) < max_backgrounds_per_modality:
-            bg_pools[mod].append({"key": row["key"], "image": str(img_path), "modality": mod})
+        return {"key": row["key"], "image": str(img_path), "modality": mod}
+
+    bg_pools = {DAY_COLOR: [], NIGHT_IR: []}
+    chunk_size = 512
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        for start in range(0, len(bg_candidates), chunk_size):
+            if all(len(p) >= max_backgrounds_per_modality for p in bg_pools.values()):
+                break
+            batch = bg_candidates[start:start + chunk_size]
+            for item in pool.map(_classify_bg_row, batch):
+                if item is None:
+                    continue
+                mod = item["modality"]
+                if len(bg_pools[mod]) < max_backgrounds_per_modality:
+                    bg_pools[mod].append(item)
 
     if not (bg_pools[DAY_COLOR] or bg_pools[NIGHT_IR]):
         raise ValueError("Unable to decode any train background images")
 
-    # Step 3: Build per-class crop inventory (train-only), with safe fallback if strict filter empties a class.
-    strict_crops = defaultdict(list)
-    fallback_crops = defaultdict(list)
-    for row in rare_source_rows:
+    # Step 3: Build per-class crop inventory (train-only, parallel deterministic scan).
+    def _scan_rare_row(row):
         img_path = local_child(frozen_root, row["image"])
         lbl_path = local_child(frozen_root, row["label"])
         img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if img is None:
-            continue
+            return [], []
         ih, iw = img.shape[:2]
         mod = classify_modality(img, chroma_threshold=chroma_threshold)
+        strict_items = []
+        fallback_items = []
         for box_idx, (cid, cx, cy, bw, bh) in enumerate(parse_yolo_label(lbl_path)):
             if cid not in rare_classes:
                 continue
@@ -239,8 +261,18 @@ def generate_rare_copypaste(
                 "rel_wh": [bw, bh],
                 "modality": mod,
             }
-            fallback_crops[cid].append(entry)
+            fallback_items.append((cid, entry))
             if min(pw, ph) >= min_box_px and area_ratio <= max_box_area_ratio:
+                strict_items.append((cid, entry))
+        return strict_items, fallback_items
+
+    strict_crops = defaultdict(list)
+    fallback_crops = defaultdict(list)
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        for strict_items, fallback_items in pool.map(_scan_rare_row, rare_source_rows):
+            for cid, entry in fallback_items:
+                fallback_crops[cid].append(entry)
+            for cid, entry in strict_items:
                 strict_crops[cid].append(entry)
 
     # Step 4: Plan target synthetic instances per rare class respecting target_per_class & max_per_source.
@@ -265,32 +297,17 @@ def generate_rare_copypaste(
     for mod in (DAY_COLOR, NIGHT_IR):
         rng.shuffle(planned_instances[mod])
 
-    # Step 5: Composite synthetic images into standard Ultralytics layout.
+    # Step 5: Composite synthetic images into standard Ultralytics layout (deterministic planning + parallel execution).
     images_dir = out_root / "images" / "train"
     labels_dir = out_root / "labels" / "train"
     images_dir.mkdir(parents=True, exist_ok=True)
     labels_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest_rows = []
-    class_added = Counter()
-    modality_stats = Counter()
-    modality_fallbacks = 0
-    grabcut_fallbacks = 0
-    img_counter = 0
-
     min_obj, max_obj = int(objects_per_image[0]), int(objects_per_image[1])
     if min_obj < 1 or max_obj < min_obj:
         raise ValueError("Invalid objects_per_image range")
 
-    src_cache = {}
-
-    def read_source_cached(path_str):
-        if path_str not in src_cache:
-            if len(src_cache) > 64:
-                src_cache.clear()
-            src_cache[path_str] = cv2.imread(path_str, cv2.IMREAD_COLOR)
-        return src_cache[path_str]
-
+    planned_tasks = []
     for mod in (DAY_COLOR, NIGHT_IR):
         queue = planned_instances[mod]
         if not queue:
@@ -302,144 +319,172 @@ def generate_rare_copypaste(
             bg_pool = bg_pools[other]
             used_fallback_mod = True
         idx = 0
-        while idx < len(queue) and img_counter < int(max_images):
+        while idx < len(queue) and len(planned_tasks) < int(max_images):
             want = min(rng.randint(min_obj, max_obj), len(queue) - idx)
             chosen = queue[idx:idx + want]
             idx += want
-
             bg_entry = bg_pool[rng.randrange(len(bg_pool))]
-            bg_raw = cv2.imread(bg_entry["image"], cv2.IMREAD_COLOR)
-            if bg_raw is None:
+            task_seed = rng.randrange(1 << 31)
+            planned_tasks.append((len(planned_tasks) + 1, mod, used_fallback_mod, bg_entry, chosen, task_seed))
+
+    tls = threading.local()
+
+    def read_source_cached(path_str):
+        cache = getattr(tls, "src_cache", None)
+        if cache is None:
+            cache = {}
+            tls.src_cache = cache
+        if path_str not in cache:
+            if len(cache) > 32:
+                cache.clear()
+            cache[path_str] = cv2.imread(path_str, cv2.IMREAD_COLOR)
+        return cache[path_str]
+
+    def _composite_task(task):
+        task_idx, mod, used_fallback_mod, bg_entry, chosen, task_seed = task
+        trng = random.Random(task_seed)
+        bg_raw = cv2.imread(bg_entry["image"], cv2.IMREAD_COLOR)
+        if bg_raw is None:
+            return None
+        canvas = resize_long_edge(bg_raw, int(output_imgsz)).copy()
+        ch, cw = canvas.shape[:2]
+
+        placed_boxes = []
+        label_lines = []
+        inst_meta = []
+        local_gc_fallbacks = 0
+        for item in chosen:
+            src_img = read_source_cached(item["source_image"])
+            if src_img is None:
                 continue
-            canvas = resize_long_edge(bg_raw, int(output_imgsz)).copy()
-            ch, cw = canvas.shape[:2]
-
-            placed_boxes = []
-            label_lines = []
-            inst_meta = []
-            for item in chosen:
-                src_img = read_source_cached(item["source_image"])
-                if src_img is None:
-                    continue
-                sx1, sy1, sx2, sy2 = item["xyxy"]
-                crop = src_img[sy1:sy2, sx1:sx2]
-                if crop.size == 0:
-                    continue
-
-                # Determine target dimensions with Large Scale Jittering & sensible bounds.
-                scale_mul = rng.uniform(float(scale_range[0]), float(scale_range[1]))
-                raw_rel_w, raw_rel_h = item["rel_wh"]
-                aspect = float(crop.shape[1]) / max(1.0, float(crop.shape[0]))
-                tw = int(round(raw_rel_w * cw * scale_mul))
-                th = int(round(raw_rel_h * ch * scale_mul))
-                min_dim = max(16, int(round(min(cw, ch) * 0.06)))
-                max_w = max(min_dim, int(round(cw * 0.55)))
-                max_h = max(min_dim, int(round(ch * 0.55)))
-                tw = max(min_dim, min(max_w, tw))
-                th = max(min_dim, min(max_h, int(round(tw / max(0.1, aspect)))))
-                if th > max_h:
-                    th = max_h
-                    tw = max(min_dim, min(max_w, int(round(th * aspect))))
-                if tw >= cw or th >= ch:
-                    continue
-
-                # Find non-overlapping placement avoiding top/bottom watermark strips.
-                y_low = int(math.ceil(ch * watermark_margin))
-                y_high = int(math.floor(ch * (1.0 - watermark_margin))) - th
-                if y_high < y_low:
-                    y_low = 0
-                    y_high = ch - th
-                x_high = cw - tw
-                if x_high < 0 or y_high < y_low:
-                    continue
-
-                placed = None
-                for _ in range(25):
-                    px1 = rng.randint(0, x_high)
-                    py1 = rng.randint(y_low, y_high)
-                    cand = (px1, py1, px1 + tw, py1 + th)
-                    if all(not boxes_overlap(cand, existing_b) for existing_b in placed_boxes):
-                        placed = cand
-                        break
-                if placed is None:
-                    continue
-
-                # Optional random horizontal flip on pasted instance.
-                if rng.random() < 0.5:
-                    crop = cv2.flip(crop, 1)
-
-                alpha = None
-                if mask_mode == "grabcut":
-                    pad_x = max(4, int(round((sx2 - sx1) * 0.08)))
-                    pad_y = max(4, int(round((sy2 - sy1) * 0.08)))
-                    gx1 = max(0, sx1 - pad_x)
-                    gy1 = max(0, sy1 - pad_y)
-                    gx2 = min(src_img.shape[1], sx2 + pad_x)
-                    gy2 = min(src_img.shape[0], sy2 + pad_y)
-                    ext = src_img[gy1:gy2, gx1:gx2]
-                    rect = (sx1 - gx1, sy1 - gy1, sx2 - sx1, sy2 - sy1)
-                    gc_mask = make_grabcut_mask(ext, rect)
-                    if gc_mask is not None:
-                        alpha = cv2.resize(gc_mask, (tw, th), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        grabcut_fallbacks += 1
-                if alpha is None:
-                    alpha = make_superellipse_mask(th, tw)
-
-                resized_crop = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_LINEAR)
-                px1, py1, px2, py2 = placed
-                blend_patch(canvas, resized_crop, alpha, px1, py1)
-                placed_boxes.append(placed)
-
-                ncx = ((px1 + px2) / 2.0) / cw
-                ncy = ((py1 + py2) / 2.0) / ch
-                nbw = (px2 - px1) / cw
-                nbh = (py2 - py1) / ch
-                if not (0.0 < ncx < 1.0 and 0.0 < ncy < 1.0 and 0.0 < nbw <= 1.0 and 0.0 < nbh <= 1.0):
-                    continue
-                cid = int(item["class_id"])
-                label_lines.append(f"{cid} {ncx:.6f} {ncy:.6f} {nbw:.6f} {nbh:.6f}")
-                inst_meta.append({
-                    "class_id": cid,
-                    "source_key": item["source_key"],
-                    "source_box_index": item["box_index"],
-                    "xyxy": [px1, py1, px2, py2],
-                    "scale_multiplier": round(scale_mul, 4),
-                })
-
-            if not label_lines:
+            sx1, sy1, sx2, sy2 = item["xyxy"]
+            crop = src_img[sy1:sy2, sx1:sx2]
+            if crop.size == 0:
                 continue
 
-            img_counter += 1
-            stem = f"cp_{img_counter:06d}"
-            img_out = images_dir / f"{stem}.jpg"
-            lbl_out = labels_dir / f"{stem}.txt"
-            ok = cv2.imwrite(str(img_out), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-            if not ok:
-                raise RuntimeError(f"Failed writing synthetic image: {img_out}")
-            lbl_out.write_text("\n".join(label_lines) + "\n", encoding="utf-8")
+            scale_mul = trng.uniform(float(scale_range[0]), float(scale_range[1]))
+            raw_rel_w, raw_rel_h = item["rel_wh"]
+            aspect = float(crop.shape[1]) / max(1.0, float(crop.shape[0]))
+            tw = int(round(raw_rel_w * cw * scale_mul))
+            th = int(round(raw_rel_h * ch * scale_mul))
+            min_dim = max(16, int(round(min(cw, ch) * 0.06)))
+            max_w = max(min_dim, int(round(cw * 0.55)))
+            max_h = max(min_dim, int(round(ch * 0.55)))
+            tw = max(min_dim, min(max_w, tw))
+            th = max(min_dim, min(max_h, int(round(tw / max(0.1, aspect)))))
+            if th > max_h:
+                th = max_h
+                tw = max(min_dim, min(max_w, int(round(th * aspect))))
+            if tw >= cw or th >= ch:
+                continue
 
-            cids_in_img = sorted({m["class_id"] for m in inst_meta})
-            for cid in cids_in_img:
+            y_low = int(math.ceil(ch * watermark_margin))
+            y_high = int(math.floor(ch * (1.0 - watermark_margin))) - th
+            if y_high < y_low:
+                y_low = 0
+                y_high = ch - th
+            x_high = cw - tw
+            if x_high < 0 or y_high < y_low:
+                continue
+
+            placed = None
+            for _ in range(25):
+                px1 = trng.randint(0, x_high)
+                py1 = trng.randint(y_low, y_high)
+                cand = (px1, py1, px1 + tw, py1 + th)
+                if all(not boxes_overlap(cand, existing_b) for existing_b in placed_boxes):
+                    placed = cand
+                    break
+            if placed is None:
+                continue
+
+            if trng.random() < 0.5:
+                crop = cv2.flip(crop, 1)
+
+            alpha = None
+            if mask_mode == "grabcut":
+                pad_x = max(4, int(round((sx2 - sx1) * 0.08)))
+                pad_y = max(4, int(round((sy2 - sy1) * 0.08)))
+                gx1 = max(0, sx1 - pad_x)
+                gy1 = max(0, sy1 - pad_y)
+                gx2 = min(src_img.shape[1], sx2 + pad_x)
+                gy2 = min(src_img.shape[0], sy2 + pad_y)
+                ext = src_img[gy1:gy2, gx1:gx2]
+                rect = (sx1 - gx1, sy1 - gy1, sx2 - sx1, sy2 - sy1)
+                gc_mask = make_grabcut_mask(ext, rect)
+                if gc_mask is not None:
+                    alpha = cv2.resize(gc_mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+                else:
+                    local_gc_fallbacks += 1
+            if alpha is None:
+                alpha = make_superellipse_mask(th, tw)
+
+            resized_crop = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_LINEAR)
+            px1, py1, px2, py2 = placed
+            blend_patch(canvas, resized_crop, alpha, px1, py1)
+            placed_boxes.append(placed)
+
+            ncx = ((px1 + px2) / 2.0) / cw
+            ncy = ((py1 + py2) / 2.0) / ch
+            nbw = (px2 - px1) / cw
+            nbh = (py2 - py1) / ch
+            if not (0.0 < ncx < 1.0 and 0.0 < ncy < 1.0 and 0.0 < nbw <= 1.0 and 0.0 < nbh <= 1.0):
+                continue
+            cid = int(item["class_id"])
+            label_lines.append(f"{cid} {ncx:.6f} {ncy:.6f} {nbw:.6f} {nbh:.6f}")
+            inst_meta.append({
+                "class_id": cid,
+                "source_key": item["source_key"],
+                "source_box_index": item["box_index"],
+                "xyxy": [px1, py1, px2, py2],
+                "scale_multiplier": round(scale_mul, 4),
+            })
+
+        if not label_lines:
+            return None
+
+        stem = f"cp_{task_idx:06d}"
+        img_out = images_dir / f"{stem}.jpg"
+        lbl_out = labels_dir / f"{stem}.txt"
+        ok = cv2.imwrite(str(img_out), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if not ok:
+            raise RuntimeError(f"Failed writing synthetic image: {img_out}")
+        lbl_out.write_text("\n".join(label_lines) + "\n", encoding="utf-8")
+
+        cids_in_img = sorted({m["class_id"] for m in inst_meta})
+        row = {
+            "key": stem,
+            "split": "train",
+            "origin": "rare_copypaste",
+            "modality": mod,
+            "background_key": bg_entry["key"],
+            "background_modality": bg_entry["modality"],
+            "image": str(img_out.relative_to(out_root)),
+            "image_sha256": checksum(img_out),
+            "label": str(lbl_out.relative_to(out_root)),
+            "label_sha256": checksum(lbl_out),
+            "class_ids": cids_in_img,
+            "instances": inst_meta,
+        }
+        return row, mod, used_fallback_mod, local_gc_fallbacks
+
+    manifest_rows = []
+    class_added = Counter()
+    modality_stats = Counter()
+    modality_fallbacks = 0
+    grabcut_fallbacks = 0
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        for res in pool.map(_composite_task, planned_tasks):
+            if res is None:
+                continue
+            row, mod, used_fallback_mod, local_gc_fallbacks = res
+            for cid in row["class_ids"]:
                 class_added[cid] += 1
             modality_stats[mod] += 1
             if used_fallback_mod:
                 modality_fallbacks += 1
-
-            manifest_rows.append({
-                "key": stem,
-                "split": "train",
-                "origin": "rare_copypaste",
-                "modality": mod,
-                "background_key": bg_entry["key"],
-                "background_modality": bg_entry["modality"],
-                "image": str(img_out.relative_to(out_root)),
-                "image_sha256": checksum(img_out),
-                "label": str(lbl_out.relative_to(out_root)),
-                "label_sha256": checksum(lbl_out),
-                "class_ids": cids_in_img,
-                "instances": inst_meta,
-            })
+            grabcut_fallbacks += local_gc_fallbacks
+            manifest_rows.append(row)
 
     manifest_path = out_root / "copypaste-manifest.jsonl.gz"
     tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
@@ -501,6 +546,7 @@ def main():
     parser.add_argument("--mask-mode", choices=("ellipse_feather", "grabcut"), default="ellipse_feather")
     parser.add_argument("--output-imgsz", type=int, default=TRAIN_IMAGE_SIZE)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=None, help="Thread count for parallel JPEG decode/composite")
     args = parser.parse_args()
     os.umask(0o077)
     receipt_out, receipt = generate_rare_copypaste(
@@ -515,6 +561,7 @@ def main():
         mask_mode=args.mask_mode,
         output_imgsz=args.output_imgsz,
         seed=args.seed,
+        workers=args.workers,
     )
     print(
         f"{checksum(receipt_out)}  {receipt_out} "
