@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 
 from pbiomon_legacy_partitions import records
-from pbiomon_train import check_file, checksum, local_child, verify_dataset, write_json
+from pbiomon_train import check_file, checksum, local_child, strategy_training_options, verify_dataset, write_json
 
 
 AP_CONFIDENCE = 0.001
@@ -40,8 +40,9 @@ def checkpoint(plan, experiment_digest, strategy, *, final_epoch=False):
         return check_file(Path(spec["path"]).resolve(), spec["sha256"]), spec["sha256"]
     run = Path(plan["runs"]).resolve() / experiment_digest[:16] / strategy
     state = json.loads((run / "training-status.json").read_bytes())
+    expected_epochs = strategy_training_options(plan["training"], strategy)["epochs"]
     if (state["status"] != "complete" or state["purpose"] != "comparison" or state["strategy"] != strategy
-            or state["completed_epochs"] != plan["training"]["epochs"]
+            or state["completed_epochs"] != expected_epochs
             or state["experiment_sha256"] != experiment_digest
             or checksum(run / "experiment.json") != experiment_digest):
         raise ValueError(f"Strategy {strategy} does not have a completed matching run")

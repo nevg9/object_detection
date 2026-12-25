@@ -21,6 +21,199 @@ TRAIN_IMAGE_SIZE = 640
 TRAIN_REPORT_INTERVAL = 50
 TEST_BATCH_PER_GPU = 8
 DETECTION_METRICS = ("metrics/precision(B)", "metrics/recall(B)", "metrics/mAP50(B)", "metrics/mAP50-95(B)")
+SUPPORTED_OPTIMIZERS = ("SGD", "MuSGD", "AdamW", "auto")
+BIAS_COLLAPSE_WARNING_THRESHOLD = -15.5
+BUCKET_DEFINITIONS = (
+    ("all", None, None),
+    ("main_ge10", 10, None),
+    ("main_ge20", 20, None),
+    ("frequent", 1001, None),
+    ("common", 20, 1000),
+    ("rare_10_19", 10, 19),
+    ("tail_lt10", 0, 9),
+)
+
+
+def default_close_mosaic(epochs):
+    if epochs <= 5:
+        return 0
+    return min(10, max(1, round(epochs * 0.15)))
+
+
+def strategy_training_options(training, strategy):
+    merged = {key: value for key, value in training.items() if key != "strategy_overrides"}
+    overrides = training.get("strategy_overrides", {})
+    if overrides:
+        if not isinstance(overrides, dict):
+            raise ValueError("training.strategy_overrides must be a mapping")
+        if strategy in overrides:
+            if not isinstance(overrides[strategy], dict):
+                raise ValueError(f"training.strategy_overrides[{strategy}] must be a mapping")
+            merged.update(overrides[strategy])
+    optimizer = merged.get("optimizer", "SGD")
+    if optimizer not in SUPPORTED_OPTIMIZERS:
+        raise ValueError(f"Unsupported optimizer: {optimizer}")
+    epochs = int(merged["epochs"])
+    if epochs < 1:
+        raise ValueError("training.epochs must be positive")
+    lr0 = float(merged["lr0"])
+    if not (math.isfinite(lr0) and lr0 > 0):
+        raise ValueError("training.lr0 must be finite and positive")
+    warmup_bias_lr = float(merged.get("warmup_bias_lr", 0.0))
+    if not (math.isfinite(warmup_bias_lr) and warmup_bias_lr >= 0.0):
+        raise ValueError("training.warmup_bias_lr must be finite and non-negative")
+    if optimizer == "AdamW" and warmup_bias_lr > lr0 * 1.0001:
+        raise ValueError(
+            f"Unsafe AdamW warmup_bias_lr={warmup_bias_lr} exceeds lr0={lr0}; "
+            "this collapses long-tail classification biases during warmup"
+        )
+    close_mosaic = int(merged.get("close_mosaic", default_close_mosaic(epochs)))
+    if not 0 <= close_mosaic <= epochs:
+        raise ValueError("training.close_mosaic must be between 0 and epochs")
+    merged.update({
+        "optimizer": optimizer,
+        "epochs": epochs,
+        "lr0": lr0,
+        "lrf": float(merged.get("lrf", 0.01)),
+        "momentum": float(merged.get("momentum", 0.937)),
+        "weight_decay": float(merged.get("weight_decay", 0.0005)),
+        "warmup_epochs": float(merged.get("warmup_epochs", 3.0)),
+        "warmup_bias_lr": warmup_bias_lr,
+        "cos_lr": bool(merged.get("cos_lr", True)),
+        "close_mosaic": close_mosaic,
+        "erasing": float(merged.get("erasing", 0.0)),
+        "mixup": float(merged.get("mixup", 0.0)),
+        "mosaic": float(merged.get("mosaic", 1.0)),
+    })
+    return merged
+
+
+def verify_derived_train_manifest(spec, dataset_receipt_sha256):
+    if not isinstance(spec, dict) or not spec.get("receipt") or not spec.get("sha256"):
+        raise ValueError("Derived train_manifest requires receipt path and sha256")
+    receipt_path = check_file(Path(spec["receipt"]).resolve(), spec["sha256"])
+    seal = json.loads(receipt_path.read_bytes())
+    if seal.get("dataset_receipt_sha256") != dataset_receipt_sha256:
+        raise ValueError("Derived train_manifest belongs to a different frozen dataset")
+    manifest_file = local_child(receipt_path.parent, seal["train_manifest"])
+    check_file(manifest_file, seal["train_manifest_sha256"])
+    total_lines = int(seal["total_train_entries"])
+    if total_lines < 1:
+        raise ValueError("Derived train_manifest is empty")
+    return manifest_file, total_lines, seal
+
+
+def compute_bucket_metrics(ap_class_index, ap50_per_class, ap_per_class, p_per_class, r_per_class,
+                           nt_per_class, train_class_counts):
+    rows = []
+    for idx, cid_raw in enumerate(ap_class_index):
+        cid = int(cid_raw)
+        targets = int(nt_per_class[cid]) if nt_per_class is not None and cid < len(nt_per_class) else 0
+        rows.append({
+            "class_id": cid,
+            "train_images": int(train_class_counts.get(str(cid), 0)),
+            "targets": targets,
+            "ap50": float(ap50_per_class[idx]),
+            "ap50_95": float(ap_per_class[idx]),
+            "precision": float(p_per_class[idx]),
+            "recall": float(r_per_class[idx]),
+        })
+    buckets = {}
+    for name, low, high in BUCKET_DEFINITIONS:
+        matched = [
+            row for row in rows
+            if (low is None or row["train_images"] >= low)
+            and (high is None or row["train_images"] <= high)
+        ]
+        if matched:
+            n = len(matched)
+            buckets[name] = {
+                "classes": n,
+                "targets": sum(row["targets"] for row in matched),
+                "precision": round(sum(row["precision"] for row in matched) / n, 6),
+                "recall": round(sum(row["recall"] for row in matched) / n, 6),
+                "mAP50": round(sum(row["ap50"] for row in matched) / n, 6),
+                "mAP50-95": round(sum(row["ap50_95"] for row in matched) / n, 6),
+            }
+        else:
+            buckets[name] = {
+                "classes": 0, "targets": 0,
+                "precision": None, "recall": None, "mAP50": None, "mAP50-95": None,
+            }
+    total_targets = sum(row["targets"] for row in rows)
+    if total_targets > 0:
+        buckets["weighted"] = {
+            "classes": len(rows),
+            "targets": total_targets,
+            "mAP50": round(sum(row["ap50"] * row["targets"] for row in rows) / total_targets, 6),
+            "mAP50-95": round(sum(row["ap50_95"] * row["targets"] for row in rows) / total_targets, 6),
+        }
+    else:
+        buckets["weighted"] = {"classes": 0, "targets": 0, "mAP50": None, "mAP50-95": None}
+    return buckets
+
+
+def extract_validator_bucket_metrics(validator, train_class_counts):
+    if validator is None or not hasattr(validator, "metrics") or validator.metrics is None:
+        return None
+    box = getattr(validator.metrics, "box", None)
+    if box is None:
+        return None
+    ap_idx = getattr(box, "ap_class_index", None)
+    if ap_idx is None or len(ap_idx) == 0:
+        return None
+    nt_per_class = getattr(validator.metrics, "nt_per_class", None)
+    return compute_bucket_metrics(
+        ap_idx, box.ap50, box.ap, box.p, box.r, nt_per_class, train_class_counts
+    )
+
+
+def compute_head_bias_health(model, train_class_counts, *, legacy_class_count=1167,
+                             collapse_threshold=BIAS_COLLAPSE_WARNING_THRESHOLD):
+    import torch
+
+    unwrapped = getattr(model, "module", model)
+    layers = getattr(unwrapped, "model", None)
+    if layers is None or len(layers) == 0:
+        return None
+    head = layers[-1]
+    branches = getattr(head, "one2one_cv3", None) or getattr(head, "cv3", None)
+    if not branches:
+        return None
+    biases = [branch[-1].bias.detach().float().cpu() for branch in branches if branch[-1].bias is not None]
+    if not biases:
+        return None
+    mean_bias = torch.stack(biases, dim=0).mean(dim=0)
+    nc = int(mean_bias.numel())
+
+    groups = {
+        "train_1_10": [i for i in range(nc) if 1 <= int(train_class_counts.get(str(i), 0)) <= 10],
+        "train_11_50": [i for i in range(nc) if 11 <= int(train_class_counts.get(str(i), 0)) <= 50],
+        "train_51_200": [i for i in range(nc) if 51 <= int(train_class_counts.get(str(i), 0)) <= 200],
+        "train_gt10k": [i for i in range(nc) if int(train_class_counts.get(str(i), 0)) > 10000],
+    }
+    if nc > legacy_class_count:
+        groups["added_classes"] = list(range(legacy_class_count, nc))
+
+    stats = {}
+    for name, indices in groups.items():
+        if not indices:
+            continue
+        vals = mean_bias[indices]
+        stats[name] = {
+            "classes": len(indices),
+            "mean": round(float(vals.mean()), 4),
+            "min": round(float(vals.min()), 4),
+            "max": round(float(vals.max()), 4),
+        }
+    tail = stats.get("train_1_10")
+    collapse_warning = bool(tail is not None and tail["mean"] < collapse_threshold)
+    return {
+        "num_classes": nc,
+        "collapse_threshold": collapse_threshold,
+        "collapse_warning": collapse_warning,
+        "groups": stats,
+    }
 
 
 def compact_training_video_settings():
@@ -50,7 +243,7 @@ def check_file(path, expected):
 
 
 def write_json(path, value):
-    temporary = path.with_name(path.name + ".tmp")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with temporary.open("w", encoding="utf-8") as stream:
         json.dump(value, stream, ensure_ascii=False, indent=2)
         stream.write("\n")
@@ -117,7 +310,7 @@ def restore_outputs(run, checkpoint, previous):
         temporary.replace(target)
 
 
-def preserve_legacy_head(model, weights, old_count, new_count):
+def preserve_legacy_head(model, weights, old_count, new_count, *, new_weight_std=0.01, seed=0):
     import torch
     from ultralytics.nn.modules.head import Detect
 
@@ -129,6 +322,8 @@ def preserve_legacy_head(model, weights, old_count, new_count):
         or len(original.cv3) != len(expanded.cv3)
     ):
         raise ValueError("Strategy A needs a compatible YOLO11m detection head")
+    generator = torch.Generator()
+    generator.manual_seed(int(seed))
     with torch.no_grad():
         for old_branch, new_branch in zip(original.cv3, expanded.cv3):
             old_out, new_out = old_branch[-1], new_branch[-1]
@@ -142,6 +337,14 @@ def preserve_legacy_head(model, weights, old_count, new_count):
                 raise ValueError("Strategy A classification output cannot be expanded in place")
             new_out.weight[:old_count].copy_(old_out.weight)
             new_out.bias[:old_count].copy_(old_out.bias)
+            if new_count > old_count:
+                # Keep newly added head slices calm at step 0 so random logits do not shock legacy classes.
+                added_w = torch.empty(
+                    new_out.weight[old_count:].shape, dtype=torch.float32
+                ).normal_(0.0, float(new_weight_std), generator=generator)
+                new_out.weight[old_count:].copy_(added_w.to(device=new_out.weight.device, dtype=new_out.weight.dtype))
+                legacy_bias_prior = float(old_out.bias.detach().float().mean().item())
+                new_out.bias[old_count:].fill_(legacy_bias_prior)
             if not (
                 torch.equal(new_out.weight[:old_count], old_out.weight)
                 and torch.equal(new_out.bias[:old_count], old_out.bias)
@@ -152,7 +355,7 @@ def preserve_legacy_head(model, weights, old_count, new_count):
 
 def run_training(args, experiment, experiment_digest, run, data, counts, initial):
     purpose = experiment["purpose"]
-    options = experiment["training"]
+    options = strategy_training_options(experiment["training"], args.strategy)
     external = args.ddp_worker and "local_gpus" in options
     report_test_each_epoch = external and purpose == "comparison" and set(counts) == {"train", "test"}
     gpus = options.get("gpus", 1)
@@ -182,6 +385,11 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     spec = experiment["dataset"]
     dataset_receipt = check_file(Path(spec["receipt"]).resolve(), spec["sha256"])
     seal = json.loads(dataset_receipt.read_bytes())
+    class_counts_path = dataset_receipt.parent / "class-counts.json"
+    train_class_counts = (
+        json.loads(class_counts_path.read_bytes()).get("train", {}).get("images", {})
+        if class_counts_path.is_file() else {}
+    )
     compact = [seal[name]["settings"] for name in ("prepared_archive_training", "compact_training_video") if name in seal]
     if compact:
         actual = compact_training_video_settings()
@@ -209,6 +417,35 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         registry = json.loads(data.with_name("classes.json").read_bytes())
         if [(row["id"], row["name"]) for row in registry] != sorted(names.items()):
             raise ValueError("Class registry and dataset YAML disagree")
+
+    expected_train_count = counts["train"]
+    effective_data = data
+    if options.get("train_manifest"):
+        derived_train_file, derived_count, derived_seal = verify_derived_train_manifest(
+            options["train_manifest"], spec["sha256"]
+        )
+        expected_train_count = derived_count
+        effective_data = run / "derived-data.yaml"
+        derived_def = {
+            **definition,
+            "path": str(data.parent.resolve()),
+            "train": str(derived_train_file),
+            "val": definition["val"],
+            "test": definition["test"],
+            "names": [names[i] for i in range(len(names))],
+        }
+        if leader:
+            write_json(effective_data, derived_def)
+            write_json(run / "derived-train-manifest.json", {
+                "receipt": str(Path(options["train_manifest"]["receipt"]).resolve()),
+                "sha256": options["train_manifest"]["sha256"],
+                "train_manifest": str(derived_train_file),
+                "total_train_entries": derived_count,
+                "derived_kind": derived_seal.get("kind"),
+            })
+        elif not effective_data.is_file():
+            # Ensure non-leader workers on other nodes also have their local derived-data.yaml.
+            write_json(effective_data, derived_def)
 
     trainer_type = None
     if external:
@@ -245,7 +482,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             model.ckpt.get("optimizer") is None
             or not model.ckpt.get("scaler")
             or model.ckpt["epoch"] + 1 != previous["completed_epochs"]
-            or Path(model.ckpt["train_args"]["data"]).resolve() != data
+            or Path(model.ckpt["train_args"]["data"]).resolve() != effective_data.resolve()
             or model.names != names
         ):
             raise ValueError("Resume checkpoint does not contain the expected data and training state")
@@ -259,11 +496,14 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 class ExpandedDetectionTrainer(trainer_type or DetectionTrainer):
                     def get_model(self, cfg=None, weights=None, verbose=True):
                         target = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
-                        levels = preserve_legacy_head(target, weights, len(old_names), len(names))
+                        levels = preserve_legacy_head(
+                            target, weights, len(old_names), len(names), seed=options["seed"]
+                        )
                         if leader:
                             write_json(run / "head-transfer.json", {
                                 "legacy_classes": len(old_names), "total_classes": len(names),
                                 "added_classes": len(names) - len(old_names), "verified_head_levels": levels,
+                                "new_weight_std": 0.01,
                             })
                         return target
 
@@ -274,9 +514,9 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     def check_loaded(trainer):
         nonlocal gc_frozen
         actual = {"train": len(trainer.train_loader.dataset), "val": len(trainer.test_loader.dataset)}
-        expected = {"train": counts["train"], "val": counts["val"] if "val" in counts else counts["test"]}
+        expected = {"train": expected_train_count, "val": counts["val"] if "val" in counts else counts["test"]}
         if actual != expected:
-            raise ValueError(f"Ultralytics loaded unexpected split sizes: {actual}")
+            raise ValueError(f"Ultralytics loaded unexpected split sizes: {actual} (expected {expected})")
         dataset = trainer.train_loader.dataset
         if compact and (
             dataset.imgsz != TRAIN_IMAGE_SIZE or dataset.rect or dataset.tile or trainer.args.multi_scale
@@ -325,7 +565,42 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             "scaler": trainer.scaler.state_dict(), "resumed_at": dt.datetime.now().astimezone().isoformat(),
         })
 
-    def write_test_report(trainer, epoch, metrics, checkpoint_digest):
+    best_tracker_path = run / "weights" / "best_main_ge10.json"
+
+    def maybe_update_best_main(epoch, bucket_metrics, checkpoint_path, checkpoint_digest):
+        if not leader or not bucket_metrics or not checkpoint_path.is_file():
+            return
+        primary = bucket_metrics.get("main_ge10") or {}
+        metric_name = "main_ge10.mAP50-95"
+        score = primary.get("mAP50-95")
+        if score is None:
+            metric_name = "all.mAP50-95"
+            score = (bucket_metrics.get("all") or {}).get("mAP50-95")
+        if score is None or not math.isfinite(score):
+            return
+        previous_best = json.loads(best_tracker_path.read_bytes()) if best_tracker_path.is_file() else None
+        if previous_best is not None and float(previous_best["metric_value"]) >= float(score):
+            return
+        best_weights = run / "weights" / "best_main_ge10.pt"
+        best_weights.parent.mkdir(parents=True, exist_ok=True)
+        temporary = best_weights.with_name("." + best_weights.name + ".tmp")
+        shutil.copyfile(checkpoint_path, temporary)
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        temporary.replace(best_weights)
+        write_json(best_tracker_path, {
+            "strategy": args.strategy,
+            "epoch": epoch,
+            "metric_name": metric_name,
+            "metric_value": float(score),
+            "checkpoint_sha256": checkpoint_digest,
+            "experiment_sha256": experiment_digest,
+            "dataset_receipt_sha256": spec["sha256"],
+            "bucket_metrics": bucket_metrics,
+            "updated_at": dt.datetime.now().astimezone().isoformat(),
+        })
+
+    def write_test_report(trainer, epoch, metrics, checkpoint_digest, checkpoint_path=None):
         if not leader:
             return
         if metrics is None:
@@ -333,15 +608,48 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         scores = {key: float(metrics[key]) for key in DETECTION_METRICS}
         if not all(map(math.isfinite, scores.values())):
             raise ValueError(f"Non-finite held-out test metrics at epoch {epoch}")
+        bucket_metrics = extract_validator_bucket_metrics(getattr(trainer, "validator", None), train_class_counts)
+        eval_model = getattr(getattr(trainer, "ema", None), "ema", None) or getattr(trainer, "model", None)
+        bias_health = (
+            compute_head_bias_health(eval_model, train_class_counts)
+            if eval_model is not None and train_class_counts else None
+        )
         reports = run / "epoch-test-metrics"
         reports.mkdir(exist_ok=True)
         result = {"strategy": args.strategy, "epoch": epoch, "split": "test", "images": counts["test"],
                   "experiment_sha256": experiment_digest, "dataset_receipt_sha256": spec["sha256"],
                   "checkpoint_sha256": checkpoint_digest, "world_size": gpus,
                   "batch_per_gpu": trainer.test_loader.batch_size, "metrics": scores,
+                  "bucket_metrics": bucket_metrics, "head_bias_health": bias_health,
                   "at": dt.datetime.now().astimezone().isoformat()}
         write_json(reports / f"epoch-{epoch:06d}.json", result)
+        if checkpoint_path is not None:
+            maybe_update_best_main(epoch, bucket_metrics, checkpoint_path, checkpoint_digest)
         print("Pbiomon test metrics " + json.dumps(result, ensure_ascii=False), flush=True)
+        if bucket_metrics:
+            m10 = bucket_metrics.get("main_ge10") or {}
+            fq = bucket_metrics.get("frequent") or {}
+            cm = bucket_metrics.get("common") or {}
+            r10 = bucket_metrics.get("rare_10_19") or {}
+            t10 = bucket_metrics.get("tail_lt10") or {}
+            wt = bucket_metrics.get("weighted") or {}
+            fmt = lambda v: f"{v:.4f}" if isinstance(v, (int, float)) else "n/a"
+            print(
+                f"Pbiomon epoch {epoch:02d} buckets (mAP50-95): "
+                f"main>=10={fmt(m10.get('mAP50-95'))} ({m10.get('classes', 0)}c) | "
+                f"freq={fmt(fq.get('mAP50-95'))} common={fmt(cm.get('mAP50-95'))} "
+                f"rare10-19={fmt(r10.get('mAP50-95'))} tail<10={fmt(t10.get('mAP50-95'))} | "
+                f"wAP95={fmt(wt.get('mAP50-95'))}",
+                flush=True,
+            )
+        if bias_health and bias_health.get("collapse_warning"):
+            tail_b = bias_health["groups"].get("train_1_10", {})
+            print(
+                f"WARNING Pbiomon epoch {epoch:02d} long-tail head bias collapse detected: "
+                f"train_1_10 mean={tail_b.get('mean')} min={tail_b.get('min')} "
+                f"(threshold={bias_health['collapse_threshold']})",
+                flush=True,
+            )
 
     def evaluate_for_report(trainer):
         # Keep intermediate test results out of checkpoint selection and early stopping.
@@ -358,10 +666,15 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         if epoch < options["epochs"]:
             metrics = evaluate_for_report(trainer)
             if leader:
-                receipt = run / "continuations" / f"epoch-{epoch:06d}" / "receipt.json"
-                write_test_report(trainer, epoch, metrics, json.loads(receipt.read_bytes())["checkpoint_sha256"])
+                ckpt_dir = run / "continuations" / f"epoch-{epoch:06d}"
+                receipt = ckpt_dir / "receipt.json"
+                write_test_report(
+                    trainer, epoch, metrics,
+                    json.loads(receipt.read_bytes())["checkpoint_sha256"],
+                    checkpoint_path=ckpt_dir / "last.pt",
+                )
         elif leader:
-            write_test_report(trainer, epoch, trainer.metrics, checksum(trainer.last))
+            write_test_report(trainer, epoch, trainer.metrics, checksum(trainer.last), checkpoint_path=trainer.last)
 
     def report_resumed_checkpoint(trainer):
         if not args.resume:
@@ -392,7 +705,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             trainer.epoch = original_epoch if original_epoch is not None else completed - 1
             trainer.loss = original_loss
             trainer.loss_items = original_loss_items
-        write_test_report(trainer, completed, metrics, previous["checkpoint_sha256"])
+        write_test_report(trainer, completed, metrics, previous["checkpoint_sha256"], checkpoint_path=checkpoint)
 
     model.add_callback("on_train_start", check_loaded)
     model.add_callback("on_train_start", mark_resume)
@@ -454,9 +767,14 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         model.add_callback("on_val_batch_end", lambda _: progress(model.trainer))
         model.add_callback("on_fit_epoch_end", lambda trainer: progress(trainer, force=True))
     common = {
-        "data": str(data), "epochs": options["epochs"], "batch": batch,
+        "data": str(effective_data), "epochs": options["epochs"], "batch": batch,
         "imgsz": TRAIN_IMAGE_SIZE, "workers": options["workers"], "device": device, "amp": True,
-        "optimizer": "AdamW", "lr0": options["lr0"], "nbs": options["nbs"],
+        "optimizer": options["optimizer"], "lr0": options["lr0"], "lrf": options["lrf"],
+        "momentum": options["momentum"], "weight_decay": options["weight_decay"],
+        "warmup_epochs": options["warmup_epochs"], "warmup_bias_lr": options["warmup_bias_lr"],
+        "cos_lr": options["cos_lr"], "close_mosaic": options["close_mosaic"],
+        "mosaic": options["mosaic"], "mixup": options["mixup"], "erasing": options["erasing"],
+        "nbs": options["nbs"],
         "seed": options["seed"], "patience": 0, "val": "val" in counts, "plots": False,
         "cache": False, "compile": False, "pretrained": True,
         "project": str(run.parent), "name": run.name, "exist_ok": True,
@@ -466,7 +784,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     try:
         if args.resume:
             resume_overrides = {"batch": batch, "workers": options["workers"]} if external else {}
-            model.train(trainer=trainer_type, resume=str(checkpoint), data=str(data), device=device,
+            model.train(trainer=trainer_type, resume=str(checkpoint), data=str(effective_data), device=device,
                         save_dir=str(run), **resume_overrides)
         else:
             model.train(trainer=trainer_type, **common)
@@ -479,13 +797,24 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     if not leader:
         return
     finished = model.trainer.epoch + 1 >= options["epochs"]
-    write_json(run / "training-status.json", {
+    status_payload = {
         "status": "complete" if finished else "paused",
         "strategy": args.strategy, "purpose": purpose,
         "experiment_sha256": experiment_digest, "completed_epochs": model.trainer.epoch + 1,
         "last_sha256": checksum(model.trainer.last), "best_sha256": checksum(model.trainer.best),
+        "optimizer": options["optimizer"], "lr0": options["lr0"],
+        "warmup_bias_lr": options["warmup_bias_lr"], "cos_lr": options["cos_lr"],
+        "close_mosaic": options["close_mosaic"],
         "updated_at": dt.datetime.now().astimezone().isoformat(),
-    })
+    }
+    if best_tracker_path.is_file():
+        best_meta = json.loads(best_tracker_path.read_bytes())
+        status_payload.update({
+            "best_main_ge10_epoch": best_meta["epoch"],
+            "best_main_ge10_metric": best_meta["metric_value"],
+            "best_main_ge10_sha256": best_meta["checkpoint_sha256"],
+        })
+    write_json(run / "training-status.json", status_payload)
 
 
 def main():
@@ -503,8 +832,9 @@ def main():
     purpose = plan["purpose"]
     if purpose not in ("launch-check", "comparison") or set(plan["weights"]) != {"A", "B", "C"}:
         parser.error("Invalid experiment purpose or strategy list")
+    effective_training = strategy_training_options(plan["training"], args.strategy)
     if args.pause_after is not None and (
-        purpose != "launch-check" or args.resume or not 0 < args.pause_after < plan["training"]["epochs"]
+        purpose != "launch-check" or args.resume or not 0 < args.pause_after < effective_training["epochs"]
     ):
         parser.error("--pause-after requires a new launch check and a non-final epoch")
     data, counts = verify_dataset(plan["dataset"], purpose)
@@ -548,7 +878,7 @@ def main():
                 raise ValueError("Existing run has a different experiment")
             if reached.is_file() and json.loads(reached.read_bytes())["status"] == "complete":
                 raise ValueError("Run already completed")
-            checkpoint, previous = continuation(run, digest, plan["training"]["epochs"])
+            checkpoint, previous = continuation(run, digest, effective_training["epochs"])
             restore_outputs(run, checkpoint, previous)
         else:
             run.mkdir()

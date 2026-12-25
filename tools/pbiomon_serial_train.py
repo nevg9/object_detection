@@ -19,7 +19,9 @@ import time
 import uuid
 from pathlib import Path
 
-from pbiomon_train import check_file, checksum, continuation, restore_outputs, verify_dataset, write_json
+from pbiomon_train import (
+    check_file, checksum, continuation, restore_outputs, strategy_training_options, verify_dataset, write_json,
+)
 from pbiomon_verify_replica_legacy import check_preseed_proof, frozen_legacy_catalog
 
 
@@ -344,6 +346,29 @@ class SerialTraining:
         self.copy(name, self.root / "frozen", ".frozen-replica/", fabric, checksum_files=True)
         return self.rpc(name, "replica", {**payload, "transfer_complete": True})
 
+    def derived_sync_dirs(self):
+        """Collect unique derived train_manifest / copy-paste directories under self.root to replicate."""
+        seen = []
+        training = self.config.get("training", {})
+        for strategy in STRATEGIES:
+            opts = strategy_training_options(training, strategy)
+            spec = opts.get("train_manifest")
+            if not spec:
+                continue
+            receipt_path = check_file(Path(spec["receipt"]).resolve(), spec["sha256"])
+            seal = json.loads(receipt_path.read_bytes())
+            for folder in (receipt_path.parent,):
+                rel = folder.relative_to(self.root)
+                if rel not in seen:
+                    seen.append(rel)
+            cp_receipt = seal.get("copypaste_receipt")
+            if cp_receipt:
+                cp_path = check_file(Path(cp_receipt).resolve(), seal["copypaste_receipt_sha256"])
+                cp_rel = cp_path.parent.relative_to(self.root)
+                if cp_rel not in seen:
+                    seen.append(cp_rel)
+        return seen
+
     def prepare_experiment(self, spec):
         weights = self.config["weights"]
         for weight in weights.values():
@@ -418,10 +443,13 @@ class SerialTraining:
             if any(row.get("reused_legacy") for row in replicas.values()):
                 if frozen_legacy_catalog(self.root / "frozen", spec["sha256"]) != payload["legacy_catalog"]:
                     raise ValueError("The source historical scope changed during replica synchronization")
+        derived_dirs = self.derived_sync_dirs()
         for node in self.nodes:
             if node != self.name:
                 self.copy(node, self.work / "weights", "serial-training/weights/", fabric)
                 self.copy(node, experiment.parent, "serial-training/experiments/", fabric)
+                for rel_dir in derived_dirs:
+                    self.copy(node, self.root / rel_dir, str(rel_dir) + "/", fabric, checksum_files=True)
         self.event("fleet_inputs_verified", dataset=spec, split_sizes=loader["split_sizes"], fabric=fabric,
                    reused_legacy=[name for name, state in replicas.items() if state.get("reused_legacy")])
 
@@ -470,8 +498,9 @@ class SerialTraining:
 
     def verify_completed(self, run, digest):
         status = read_json(run / "training-status.json")
+        expected_epochs = strategy_training_options(self.config["training"], status["strategy"])["epochs"]
         if (status["status"] != "complete" or status["experiment_sha256"] != digest
-                or status["completed_epochs"] != self.config["training"]["epochs"]):
+                or status["completed_epochs"] != expected_epochs):
             raise ValueError(f"Run did not complete the sealed schedule: {run}")
         check_file(run / "weights" / "last.pt", status["last_sha256"])
         check_file(run / "weights" / "best.pt", status["best_sha256"])
@@ -497,7 +526,8 @@ class SerialTraining:
         root = run / "continuations"
         resume = any(root.glob("epoch-*"))
         if resume:
-            checkpoint, record = continuation(run, digest, self.config["training"]["epochs"])
+            expected_epochs = strategy_training_options(self.config["training"], strategy)["epochs"]
+            checkpoint, record = continuation(run, digest, expected_epochs)
             restore_outputs(run, checkpoint, record)
             relative = str(checkpoint.parent.relative_to(self.root)) + "/"
             for node in self.nodes:
