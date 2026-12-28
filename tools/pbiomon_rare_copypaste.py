@@ -110,22 +110,69 @@ def boxes_overlap(box_a, box_b):
     return not (ax2 <= bx1 or bx2 <= ax1 or ay2 <= by1 or by2 <= ay1)
 
 
-def blend_patch(bg_bgr, fg_bgr, alpha, x1, y1, *, brightness_blend=0.15):
+def blend_patch(bg_bgr, fg_bgr, alpha, x1, y1, *, brightness_blend=0.15, modality=None, local_luma_align=False):
     import numpy as np
 
     h, w = fg_bgr.shape[:2]
     roi = bg_bgr[y1:y1 + h, x1:x1 + w].astype(np.float32)
     fg = fg_bgr.astype(np.float32)
-    if brightness_blend > 0:
-        fg_luma = float(fg.mean())
-        bg_luma = float(roi.mean())
+    eff_blend = float(brightness_blend)
+    if local_luma_align:
+        eff_blend = max(eff_blend, 0.45 if modality == NIGHT_IR else 0.25)
+    if eff_blend > 0.0:
+        fg_mask = alpha > 0.30
+        if fg_mask.any():
+            fg_luma = float(fg[fg_mask].mean())
+            ring_mask = (alpha > 0.02) & (alpha <= 0.30)
+            bg_luma = float(roi[ring_mask].mean()) if ring_mask.any() else float(roi.mean())
+        else:
+            fg_luma = float(fg.mean())
+            bg_luma = float(roi.mean())
         if fg_luma > 1.0:
-            target_luma = fg_luma * (1.0 - brightness_blend) + bg_luma * brightness_blend
-            gain = max(0.75, min(1.30, target_luma / fg_luma))
+            target_luma = fg_luma * (1.0 - eff_blend) + bg_luma * eff_blend
+            gain = max(0.70, min(1.35, target_luma / fg_luma))
             fg = np.clip(fg * gain, 0.0, 255.0)
+            if local_luma_align and modality == NIGHT_IR and fg_mask.any():
+                # Gently align grayscale contrast on IR images to eliminate "glowing sticker" edges.
+                fg_std = float(fg[fg_mask].std())
+                bg_std = float(roi.std())
+                if fg_std > 4.0 and bg_std > 4.0:
+                    std_ratio = max(0.75, min(1.25, (fg_std * 0.7 + bg_std * 0.3) / fg_std))
+                    fg_mean = float(fg[fg_mask].mean())
+                    fg = np.clip((fg - fg_mean) * std_ratio + fg_mean, 0.0, 255.0)
     a3 = alpha[:, :, None]
     blended = fg * a3 + roi * (1.0 - a3)
     bg_bgr[y1:y1 + h, x1:x1 + w] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+
+
+def select_rare_and_attr_targets(
+    classes: list[dict],
+    train_class_counts: dict[int, int],
+    *,
+    max_class_images: int = 50,
+    target_per_class: int = 30,
+    attr_max_class_images: int = 0,
+    attr_target_per_class: int = 0,
+) -> tuple[dict[int, int], set[int]]:
+    """Return {class_id: desired_total_instances} and the subset of attribute-scarce class IDs."""
+    targets: dict[int, int] = {}
+    attr_scarce: set[int] = set()
+    for cid, cnt in train_class_counts.items():
+        if 0 < cnt < int(max_class_images):
+            targets[cid] = int(target_per_class)
+    if int(attr_max_class_images) > 0 and int(attr_target_per_class) > 0:
+        for row in classes:
+            cid = int(row["id"])
+            cnt = train_class_counts.get(cid, 0)
+            if not (0 < cnt < int(attr_max_class_images)):
+                continue
+            age = row.get("age")
+            gender = row.get("gender")
+            is_scarce_attr = age in ("亚成体", "幼体") or gender in ("雄性", "雌性")
+            if is_scarce_attr:
+                attr_scarce.add(cid)
+                targets[cid] = max(targets.get(cid, 0), int(attr_target_per_class))
+    return targets, attr_scarce
 
 
 def generate_rare_copypaste(
@@ -134,6 +181,9 @@ def generate_rare_copypaste(
     *,
     max_class_images=50,
     target_per_class=30,
+    attr_max_class_images=0,
+    attr_target_per_class=0,
+    local_luma_align=False,
     max_per_source=12,
     max_images=20000,
     min_box_px=24,
@@ -170,8 +220,17 @@ def generate_rare_copypaste(
         check_file(local_child(frozen_root, required), seal["files"][required])
 
     class_counts = json.loads((frozen_root / "class-counts.json").read_bytes())
+    classes_reg = json.loads((frozen_root / "classes.json").read_bytes())
     train_class_counts = {int(k): int(v) for k, v in class_counts["train"]["images"].items()}
-    rare_classes = {cid for cid, cnt in train_class_counts.items() if 0 < cnt < int(max_class_images)}
+    class_targets, attr_scarce_classes = select_rare_and_attr_targets(
+        classes_reg,
+        train_class_counts,
+        max_class_images=max_class_images,
+        target_per_class=target_per_class,
+        attr_max_class_images=attr_max_class_images,
+        attr_target_per_class=attr_target_per_class,
+    )
+    rare_classes = set(class_targets)
 
     # Step 1: Scan ONLY split=="train" entries for rare-class source images and verified background images.
     rare_source_rows = []
@@ -284,7 +343,7 @@ def generate_rare_copypaste(
             skipped_classes.append(cid)
             continue
         existing = train_class_counts[cid]
-        needed = max(0, int(target_per_class) - existing)
+        needed = max(0, int(class_targets[cid]) - existing)
         capped = min(needed, len(pool) * int(max_per_source))
         if capped <= 0:
             continue
@@ -421,7 +480,10 @@ def generate_rare_copypaste(
 
             resized_crop = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_LINEAR)
             px1, py1, px2, py2 = placed
-            blend_patch(canvas, resized_crop, alpha, px1, py1)
+            blend_patch(
+                canvas, resized_crop, alpha, px1, py1,
+                modality=mod, local_luma_align=bool(local_luma_align),
+            )
             placed_boxes.append(placed)
 
             ncx = ((px1 + px2) / 2.0) / cw
@@ -504,6 +566,9 @@ def generate_rare_copypaste(
         "params": {
             "max_class_images": int(max_class_images),
             "target_per_class": int(target_per_class),
+            "attr_max_class_images": int(attr_max_class_images),
+            "attr_target_per_class": int(attr_target_per_class),
+            "local_luma_align": bool(local_luma_align),
             "max_per_source": int(max_per_source),
             "max_images": int(max_images),
             "min_box_px": int(min_box_px),
@@ -518,6 +583,8 @@ def generate_rare_copypaste(
         },
         "rare_classes_eligible": len(rare_classes),
         "rare_classes_augmented": len(class_added),
+        "attr_scarce_classes_eligible": len(attr_scarce_classes),
+        "attr_scarce_classes_augmented": sum(1 for cid in class_added if cid in attr_scarce_classes),
         "rare_classes_skipped": len(skipped_classes),
         "background_pools": {k: len(v) for k, v in bg_pools.items()},
         "generated_images": len(manifest_rows),
@@ -538,6 +605,12 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="Output directory outside the frozen dataset")
     parser.add_argument("--max-class-images", type=int, default=50, help="Augment train classes with < N images")
     parser.add_argument("--target-per-class", type=int, default=30, help="Target total instances per rare class")
+    parser.add_argument("--attr-max-class-images", type=int, default=0,
+                        help="Also augment scarce attribute classes (subadult/juv/male/female) with < N train images")
+    parser.add_argument("--attr-target-per-class", type=int, default=0,
+                        help="Target total instances per scarce attribute class")
+    parser.add_argument("--local-luma-align", action="store_true",
+                        help="Enable mask-aware local luminance & IR contrast alignment during blending")
     parser.add_argument("--max-per-source", type=int, default=12, help="Max synthetic pastes per source box")
     parser.add_argument("--max-images", type=int, default=20000, help="Global cap on generated synthetic images")
     parser.add_argument("--min-box-px", type=int, default=24, help="Minimum source box short edge in pixels")
@@ -553,6 +626,9 @@ def main():
         args.frozen, args.out,
         max_class_images=args.max_class_images,
         target_per_class=args.target_per_class,
+        attr_max_class_images=args.attr_max_class_images,
+        attr_target_per_class=args.attr_target_per_class,
+        local_luma_align=args.local_luma_align,
         max_per_source=args.max_per_source,
         max_images=args.max_images,
         min_box_px=args.min_box_px,

@@ -721,8 +721,13 @@ def upgrade_model_to_attr_detect(
     cls_gender: float | None = None,
     cls_age: float | None = None,
     attr_known_weight: float | None = None,
+    source_head: nn.Module | None = None,
 ) -> dict[str, Any]:
-    """Replace Detect head in-place with AttrDetect while preserving pretrained box & cls stem weights."""
+    """Replace Detect head in-place with AttrDetect while preserving pretrained box & cls stem weights.
+
+    When `source_head` is a compatible pretrained `AttrDetect` (e.g. Stage-2 warm-start from V4
+    `best_archive.pt`), copies its full state_dict verbatim without re-initializing head biases.
+    """
     install_attr_criterion_hook()
     old_head = model.model[-1]
     if isinstance(old_head, AttrDetect):
@@ -762,51 +767,72 @@ def upgrade_model_to_attr_detect(
     age_weights = compute_age_direction_weights(
         train_class_counts, schema["cls_to_a"], power=float(age_balance_power)
     )
-    with torch.no_grad():
-        new_head.age_dir_weights.copy_(torch.tensor(age_weights, dtype=torch.float32))
-        for old_b, new_b in zip(old_head.cv2, new_head.cv2):
-            if old_b.state_dict().keys() == new_b.state_dict().keys():
+    warm_started = False
+    if isinstance(source_head, AttrDetect):
+        src_sd = source_head.state_dict()
+        dst_sd = new_head.state_dict()
+        if src_sd.keys() != dst_sd.keys() or any(src_sd[k].shape != dst_sd[k].shape for k in dst_sd):
+            raise ValueError(
+                "Warm-start AttrDetect checkpoint architecture disagrees with requested AttrDetect config"
+            )
+        cast_sd = {k: src_sd[k].to(device=dst_sd[k].device, dtype=dst_sd[k].dtype) for k in dst_sd}
+        new_head.load_state_dict(cast_sd, strict=True)
+        with torch.no_grad():
+            if float(age_balance_power) > 0.0:
+                new_head.age_dir_weights.copy_(torch.tensor(age_weights, dtype=torch.float32))
+            for k in dst_sd:
+                if k == "age_dir_weights" and float(age_balance_power) > 0.0:
+                    continue
+                if not torch.equal(new_head.state_dict()[k].cpu(), cast_sd[k].cpu()):
+                    raise ValueError(f"Warm-start AttrDetect weight verification failed on {k}")
+        warm_started = True
+    else:
+        with torch.no_grad():
+            new_head.age_dir_weights.copy_(torch.tensor(age_weights, dtype=torch.float32))
+            for old_b, new_b in zip(old_head.cv2, new_head.cv2):
+                if old_b.state_dict().keys() == new_b.state_dict().keys():
+                    try:
+                        new_b.load_state_dict(old_b.state_dict())
+                    except RuntimeError:
+                        pass
+            for old_c, new_c in zip(old_head.cv3, new_head.cv3):
+                for idx in range(min(len(old_c), len(new_c)) - 1):
+                    try:
+                        new_c[idx].load_state_dict(old_c[idx].state_dict())
+                    except RuntimeError:
+                        pass
+            if isinstance(old_head.dfl, nn.Module) and isinstance(new_head.dfl, nn.Module):
                 try:
-                    new_b.load_state_dict(old_b.state_dict())
+                    new_head.dfl.load_state_dict(old_head.dfl.state_dict())
                 except RuntimeError:
                     pass
-        for old_c, new_c in zip(old_head.cv3, new_head.cv3):
-            for idx in range(min(len(old_c), len(new_c)) - 1):
-                try:
-                    new_c[idx].load_state_dict(old_c[idx].state_dict())
-                except RuntimeError:
-                    pass
-        if isinstance(old_head.dfl, nn.Module) and isinstance(new_head.dfl, nn.Module):
-            try:
-                new_head.dfl.load_state_dict(old_head.dfl.state_dict())
-            except RuntimeError:
-                pass
-        gen = torch.Generator()
-        gen.manual_seed(int(seed))
-        for branch in new_head.cv3:
-            conv_out = branch[-1]
-            w = torch.empty(conv_out.weight.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
-            conv_out.weight.copy_(w.to(device=conv_out.weight.device, dtype=conv_out.weight.dtype))
-        if new_head.film_v4:
-            for param in (new_head.age_out_weight, new_head.gender_out_weight):
-                w = torch.empty(param.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
-                param.copy_(w.to(device=param.device, dtype=param.dtype))
-        elif use_film:
-            for out_conv in (new_head.gender_out, new_head.age_out):
-                w = torch.empty(out_conv.weight.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
-                out_conv.weight.copy_(w.to(device=out_conv.weight.device, dtype=out_conv.weight.dtype))
-        else:
-            for heads_list in (new_head.cv3_gender, new_head.cv3_age):
-                for branch in heads_list:
-                    conv_out = branch[-1]
-                    w = torch.empty(conv_out.weight.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
-                    conv_out.weight.copy_(w.to(device=conv_out.weight.device, dtype=conv_out.weight.dtype))
+            gen = torch.Generator()
+            gen.manual_seed(int(seed))
+            for branch in new_head.cv3:
+                conv_out = branch[-1]
+                w = torch.empty(conv_out.weight.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
+                conv_out.weight.copy_(w.to(device=conv_out.weight.device, dtype=conv_out.weight.dtype))
+            if new_head.film_v4:
+                for param in (new_head.age_out_weight, new_head.gender_out_weight):
+                    w = torch.empty(param.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
+                    param.copy_(w.to(device=param.device, dtype=param.dtype))
+            elif use_film:
+                for out_conv in (new_head.gender_out, new_head.age_out):
+                    w = torch.empty(out_conv.weight.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
+                    out_conv.weight.copy_(w.to(device=out_conv.weight.device, dtype=out_conv.weight.dtype))
+            else:
+                for heads_list in (new_head.cv3_gender, new_head.cv3_age):
+                    for branch in heads_list:
+                        conv_out = branch[-1]
+                        w = torch.empty(conv_out.weight.shape, dtype=torch.float32).normal_(0.0, 0.01, generator=gen)
+                        conv_out.weight.copy_(w.to(device=conv_out.weight.device, dtype=conv_out.weight.dtype))
 
     sp_counts = aggregate_species_train_counts(train_class_counts, schema["cls_to_sp"], schema["nc_sp"])
-    if free_bias:
-        new_head.bias_init()
-    else:
-        new_head.init_species_prior_bias(sp_counts, total_train_images)
+    if not warm_started:
+        if free_bias:
+            new_head.bias_init()
+        else:
+            new_head.init_species_prior_bias(sp_counts, total_train_images)
     new_head.to(next(old_head.parameters()).device)
     model.model[-1] = new_head
     model.nc = schema["nc"]
@@ -821,10 +847,11 @@ def upgrade_model_to_attr_detect(
         "sp_emb_dim": int(sp_emb_dim),
         "sp_temp": float(sp_temp),
         "free_bias": bool(free_bias),
+        "warm_started": warm_started,
         "attr_gender_gain": new_head.attr_gender_gain,
         "attr_age_gain": new_head.attr_age_gain,
         "attr_known_weight": new_head.attr_known_weight,
-        "age_dir_weights": age_weights,
+        "age_dir_weights": [round(float(x), 4) for x in new_head.age_dir_weights.tolist()],
         "channels": ch,
         "species_with_gender": int(sum(schema["sp_has_gender"])),
         "species_with_age": int(sum(schema["sp_has_age"])),

@@ -9,7 +9,13 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 from pbiomon_build_rfs_split import build_rfs_split, compute_class_repeat_factors
-from pbiomon_rare_copypaste import DAY_COLOR, NIGHT_IR, classify_modality, generate_rare_copypaste
+from pbiomon_rare_copypaste import (
+    DAY_COLOR,
+    NIGHT_IR,
+    classify_modality,
+    generate_rare_copypaste,
+    select_rare_and_attr_targets,
+)
 from pbiomon_serial_train import SerialTraining
 from pbiomon_train import (
     build_archive_subset_dataset,
@@ -288,6 +294,43 @@ class TestTrainingPolicyAndMetrics(unittest.TestCase):
             self.assertEqual(sub.batch.tolist(), [0, 0, 1])
             self.assertEqual(sub.batch_shapes.tolist(), [[480, 640], [640, 640]])
 
+    def test_v5_options_and_imgsz_validation(self):
+        cfg = {
+            "optimizer": "AdamW",
+            "epochs": 15,
+            "imgsz": 800,
+            "lr0": 0.0002,
+            "lrf": 0.05,
+            "warmup_epochs": 1.0,
+            "warmup_bias_lr": 0.0,
+            "mosaic": 0.5,
+            "mixup": 0.0,
+            "close_mosaic": 5,
+            "erasing": 0.0,
+            "hsv_s": 0.5,
+            "attr_head": True,
+            "use_film": True,
+            "film_v4": True,
+            "free_bias": True,
+            "camera_trap_aug": True,
+            "watermark_mask": True,
+            "watermark_mask_prob": 0.35,
+            "watermark_margin": 0.08,
+            "legacy_eval_interval": 5,
+            "deterministic": False,
+        }
+        resolved = strategy_training_options(cfg, "B")
+        self.assertEqual(resolved["imgsz"], 800)
+        self.assertTrue(resolved["camera_trap_aug"])
+        self.assertTrue(resolved["watermark_mask"])
+        self.assertAlmostEqual(resolved["watermark_mask_prob"], 0.35)
+        self.assertAlmostEqual(resolved["watermark_margin"], 0.08)
+        self.assertTrue(resolved["close_camera_trap_on_close_mosaic"])
+
+        bad = dict(cfg, imgsz=650)
+        with self.assertRaises(ValueError):
+            strategy_training_options(bad, "B")
+
     def test_bucket_metrics_computation(self):
         # 4 classes spanning tail<10 (id=1), rare_10_19 (id=2), common (id=3), frequent (id=4)
         train_counts = {"1": 3, "2": 15, "3": 200, "4": 5000}
@@ -555,6 +598,88 @@ class TestRareCopyPasteAndPipeline(unittest.TestCase):
             )
             self.assertGreater(gc_receipt["generated_images"], 0)
 
+            # V5 attribute-scarce targeting + local luminance alignment
+            classes_v5 = json.loads((frozen / "classes.json").read_text(encoding="utf-8"))
+            classes_v5[3]["age"] = "亚成体"  # class 3 has 50 images (>= max_class_images=50, < attr_max=100)
+            targets_map, attr_set = select_rare_and_attr_targets(
+                classes_v5, {1: 2, 2: 1, 3: 50, 4: 5000},
+                max_class_images=50, target_per_class=30,
+                attr_max_class_images=100, attr_target_per_class=60,
+            )
+            self.assertIn(3, attr_set)
+            self.assertEqual(targets_map[3], 60)
+            self.assertNotIn(4, targets_map)
+
+            write_json(frozen / "classes.json", classes_v5)
+            receipt = json.loads((frozen / "receipt.json").read_text(encoding="utf-8"))
+            receipt["files"]["classes.json"] = checksum(frozen / "classes.json")
+            write_json(frozen / "receipt.json", receipt)
+            v5_cp_out = root / "copypaste_v5"
+            _, v5_cp = generate_rare_copypaste(
+                frozen, v5_cp_out,
+                max_class_images=50, target_per_class=10,
+                attr_max_class_images=100, attr_target_per_class=54,
+                local_luma_align=True, max_per_source=4, seed=11,
+            )
+            self.assertTrue(v5_cp["params"]["local_luma_align"])
+            self.assertEqual(v5_cp["attr_scarce_classes_eligible"], 1)
+            self.assertEqual(v5_cp["attr_scarce_classes_augmented"], 1)
+            self.assertIn("3", v5_cp["per_class_added_images"])
+
+    def test_v5_camera_trap_degrade_and_watermark_mask(self):
+        import numpy as np
+        from types import SimpleNamespace
+        from pbiomon_augment import CameraTrapDegrade, CameraTrapWatermarkMask, install_camera_trap_transforms
+
+        # 1. Watermark mask never covers a band overlapped by a GT box
+        img = np.full((200, 300, 3), 120, dtype=np.uint8)
+        # GT box touches top band [0, 16) -> top must stay intact, bottom [184, 200) may be masked
+        inst_top_blocked = SimpleNamespace(
+            bboxes=np.array([[50.0, 5.0, 150.0, 100.0]], dtype=np.float32),
+            normalized=False,
+            _bboxes=SimpleNamespace(format="xyxy"),
+        )
+        wm = CameraTrapWatermarkMask(margin_ratio=0.08, p=1.0)
+        res = wm({"img": img.copy(), "instances": inst_top_blocked})
+        self.assertTrue(np.all(res["img"][:16, :] == 120))  # top untouched!
+
+        # 2. All 6 degradations preserve shape, uint8 dtype, and do not touch bboxes
+        rng = np.random.default_rng(7)
+        rgb = rng.integers(20, 230, size=(160, 200, 3), dtype=np.uint8)
+        deg = CameraTrapDegrade(
+            p_gray=1.0, p_motion_blur=1.0, p_gauss_noise=1.0,
+            p_gamma=1.0, p_clahe=1.0, p_jpeg=1.0,
+        )
+        out = deg({"img": rgb.copy(), "instances": inst_top_blocked})
+        self.assertEqual(out["img"].shape, (160, 200, 3))
+        self.assertEqual(out["img"].dtype, np.uint8)
+        # Grayscale step makes B==G==R (apart from tiny noise/jpeg rounding)
+        self.assertLess(float(np.abs(out["img"][:, :, 0].astype(float) - out["img"][:, :, 2].astype(float)).mean()), 15.0)
+
+        # 3. install_camera_trap_transforms disables CameraTrapDegrade when close_mosaic sets mosaic=0
+        class DummyCompose:
+            def __init__(self, items):
+                self.transforms = list(items)
+
+        class DummyDataset:
+            def __init__(self):
+                self.hyp = SimpleNamespace(mosaic=0.5)
+                self.transforms = self.build_transforms(self.hyp)
+
+            def build_transforms(self, hyp):
+                return DummyCompose(["pre", "flip", "format"])
+
+        ds = DummyDataset()
+        install_camera_trap_transforms(ds, camera_trap_aug=True, watermark_mask=True, close_degrade_on_close_mosaic=True)
+        self.assertEqual(ds.transforms.transforms[-1], "format")
+        self.assertTrue(any(isinstance(t, CameraTrapWatermarkMask) for t in ds.transforms.transforms))
+        self.assertTrue(any(isinstance(t, CameraTrapDegrade) for t in ds.transforms.transforms))
+
+        # Rebuild as close_mosaic does (mosaic=0.0): degrade drops out, watermark stays
+        closed = ds.build_transforms(SimpleNamespace(mosaic=0.0))
+        self.assertTrue(any(isinstance(t, CameraTrapWatermarkMask) for t in closed.transforms))
+        self.assertFalse(any(isinstance(t, CameraTrapDegrade) for t in closed.transforms))
+
 
 class TestTrainingWatcher(unittest.TestCase):
     def test_watcher_formats_steps_and_epoch_eval_to_log_file(self):
@@ -798,6 +923,23 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
                     y2 = loaded(x)
                     y2 = y2[0] if isinstance(y2, tuple) else y2
                 self.assertTrue(torch.allclose(y_pre, y2, atol=1e-5))
+
+                # V5 warm-start test: load V4 AttrDetect head into a fresh DetectionModel with bit-exact weights
+                if film_v4:
+                    fresh = DetectionModel(cfg="yolo11n.yaml", nc=6, verbose=False)
+                    fresh.load(loaded)  # loads backbone + neck, skips AttrDetect head
+                    ws_info = ah.upgrade_model_to_attr_detect(
+                        fresh, registry, {"0": 100, "1": 10, "2": 5, "3": 4, "4": 1, "5": 50},
+                        total_train_images=170, seed=99,
+                        use_film=True, film_v4=True, c_attr=c_attr, sp_emb_dim=64, free_bias=True,
+                        age_balance_power=0.25, source_head=loaded.model[-1],
+                    )
+                    self.assertTrue(ws_info["warm_started"])
+                    fresh.eval()
+                    with torch.no_grad():
+                        y_ws = fresh(x)
+                        y_ws = y_ws[0] if isinstance(y_ws, tuple) else y_ws
+                    self.assertTrue(torch.allclose(y_pre, y_ws, atol=1e-5))
 
 
 if __name__ == "__main__":

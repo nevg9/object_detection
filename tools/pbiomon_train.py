@@ -79,9 +79,16 @@ def strategy_training_options(training, strategy):
     sp_temp = float(merged.get("sp_temp", 0.5))
     if not (math.isfinite(sp_temp) and sp_temp > 0):
         raise ValueError("training.sp_temp must be finite and positive")
+    imgsz = int(merged.get("imgsz", TRAIN_IMAGE_SIZE))
+    if imgsz < 32 or imgsz % 32 != 0:
+        raise ValueError(f"training.imgsz must be a positive multiple of 32, got {imgsz}")
+    watermark_margin = float(merged.get("watermark_margin", 0.08))
+    if not (0.0 < watermark_margin < 0.35):
+        raise ValueError("training.watermark_margin must be in (0.0, 0.35)")
     merged.update({
         "optimizer": optimizer,
         "epochs": epochs,
+        "imgsz": imgsz,
         "lr0": lr0,
         "lrf": float(merged.get("lrf", 0.01)),
         "momentum": float(merged.get("momentum", 0.937)),
@@ -101,6 +108,11 @@ def strategy_training_options(training, strategy):
         "hsv_h": float(merged.get("hsv_h", 0.015)),
         "hsv_s": float(merged.get("hsv_s", 0.7)),
         "hsv_v": float(merged.get("hsv_v", 0.4)),
+        "camera_trap_aug": bool(merged.get("camera_trap_aug", False)),
+        "watermark_mask": bool(merged.get("watermark_mask", False)),
+        "watermark_mask_prob": float(merged.get("watermark_mask_prob", 0.35)),
+        "watermark_margin": watermark_margin,
+        "close_camera_trap_on_close_mosaic": bool(merged.get("close_camera_trap_on_close_mosaic", True)),
         "attr_head": bool(merged.get("attr_head", False)),
         "use_film": use_film,
         "film_v4": film_v4,
@@ -501,6 +513,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     from ultralytics.utils import RANK as ULTRA_RANK
     from ultralytics.utils.metrics import box_iou
     import pbiomon_attr_head
+    import pbiomon_augment
 
     # Prevent OpenCV thread oversubscription on 32-core 8-GPU nodes and enable TensorCore autotuning for fixed 640px.
     cv2.setNumThreads(0)
@@ -713,6 +726,19 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             if external:
                 self.world_size = gpus
 
+        def build_dataset(self, img_path, mode="train", batch=None):
+            ds = super().build_dataset(img_path, mode=mode, batch=batch)
+            if mode == "train" and (options["camera_trap_aug"] or options["watermark_mask"]):
+                pbiomon_augment.install_camera_trap_transforms(
+                    ds,
+                    camera_trap_aug=options["camera_trap_aug"],
+                    watermark_mask=options["watermark_mask"],
+                    watermark_mask_prob=options["watermark_mask_prob"],
+                    watermark_margin=options["watermark_margin"],
+                    close_degrade_on_close_mosaic=options["close_camera_trap_on_close_mosaic"],
+                )
+            return ds
+
         def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
             if external and mode == "val" and report_test_each_epoch:
                 batch_size = min(batch_size, TEST_BATCH_PER_GPU)
@@ -782,6 +808,11 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         def get_model(self, cfg=None, weights=None, verbose=True):
             target = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
             if options["attr_head"] and registry is not None:
+                source_head = None
+                if weights is not None:
+                    w_layers = getattr(weights, "model", None)
+                    if w_layers and isinstance(w_layers[-1], pbiomon_attr_head.AttrDetect):
+                        source_head = w_layers[-1]
                 info = pbiomon_attr_head.upgrade_model_to_attr_detect(
                     target, registry, train_class_counts, counts["train"], seed=options["seed"],
                     use_film=options["use_film"], c_attr=options["c_attr"],
@@ -790,6 +821,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                     age_balance_power=options["age_balance_power"],
                     cls_gender=options["cls_gender"], cls_age=options["cls_age"],
                     attr_known_weight=options["attr_known_weight"],
+                    source_head=source_head,
                 )
                 if leader and not info.get("already_upgraded"):
                     write_json(run / "attr-head.json", {
@@ -801,6 +833,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                         "sp_emb_dim": info.get("sp_emb_dim"),
                         "sp_temp": info.get("sp_temp"),
                         "free_bias": info.get("free_bias"),
+                        "warm_started": info.get("warm_started"),
                         "attr_gender_gain": info.get("attr_gender_gain"),
                         "attr_age_gain": info.get("attr_age_gain"),
                         "attr_known_weight": info.get("attr_known_weight"),
@@ -899,9 +932,9 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             raise ValueError(f"Ultralytics loaded unexpected split sizes: {actual} (expected {expected})")
         dataset = trainer.train_loader.dataset
         if compact and (
-            dataset.imgsz != TRAIN_IMAGE_SIZE or dataset.rect or dataset.tile or trainer.args.multi_scale
+            dataset.imgsz != options["imgsz"] or dataset.rect or dataset.tile or trainer.args.multi_scale
         ):
-            raise ValueError("Prepared training media requires the fixed 640 detection loader")
+            raise ValueError(f"Prepared training media requires the fixed {options['imgsz']} detection loader")
         if not trainer.amp:
             raise ValueError("FP16 AMP did not pass runtime checks")
         if external and purpose == "comparison" and not gc.get_freeze_count():
@@ -1261,7 +1294,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         model.add_callback("on_fit_epoch_end", lambda trainer: progress(trainer, force=True))
     common = {
         "data": str(effective_data), "epochs": options["epochs"], "batch": batch,
-        "imgsz": TRAIN_IMAGE_SIZE, "workers": options["workers"], "device": device, "amp": True,
+        "imgsz": options["imgsz"], "workers": options["workers"], "device": device, "amp": True,
         "optimizer": options["optimizer"], "lr0": options["lr0"], "lrf": options["lrf"],
         "momentum": options["momentum"], "weight_decay": options["weight_decay"],
         "warmup_epochs": options["warmup_epochs"], "warmup_bias_lr": options["warmup_bias_lr"],
