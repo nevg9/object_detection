@@ -52,6 +52,20 @@ def resolve_experiment_digest(work: Path, explicit: str | None) -> str | None:
     return exps[0].stem if exps else None
 
 
+OLD_A_ARCHIVE_BASE = {
+    "mAP50": 0.3999,
+    "wAP50": 0.5703,
+    "sp_mAP50": 0.4982,
+    "sp_wAP50": 0.7064,
+}
+
+
+def fmt_delta(val, ref) -> str:
+    if not isinstance(val, (int, float)):
+        return ""
+    return f"({val - ref:+.4f})"
+
+
 def format_training_step(m: dict) -> str:
     step = m["epoch_step"]
     total = m["steps_per_epoch"]
@@ -69,9 +83,9 @@ def format_training_step(m: dict) -> str:
     lrs = m.get("lr") or {}
     if lrs:
         lr_w = lrs.get("pg0")
-        lr_b = lrs.get("pg2")
+        lr_b = lrs.get("pg3") if "pg3" in lrs else lrs.get("pg2")
         if lr_w is not None and lr_b is not None:
-            parts.append(f"lr={lr_w:.5f}/bias={lr_b:.5f}")
+            parts.append(f"lr={lr_w:.5f}/cls_b={lr_b:.5f}")
     if m.get("imgs_per_sec") is not None:
         parts.append(f"speed={m['imgs_per_sec']:.0f}img/s")
     if m.get("eta_epoch_sec") is not None:
@@ -81,13 +95,18 @@ def format_training_step(m: dict) -> str:
     snap = m.get("head_bias_snapshot")
     if snap and snap.get("train_1_10") is not None:
         flag = "WARN!" if snap.get("warning") else "ok"
-        parts.append(f"bias(1-10)={snap['train_1_10']:.2f}[{flag}]")
+        gt10k = snap.get("gt10k")
+        gt10k_s = f"/gt10k={gt10k:.2f}" if isinstance(gt10k, (int, float)) else ""
+        parts.append(f"bias(1-10)={snap['train_1_10']:.2f}{gt10k_s}[{flag}]")
     return " | ".join(parts)
 
 
 def format_epoch_eval(rep: dict, best_meta: dict | None = None) -> list[str]:
     v = rep["metrics"]
     b = rep.get("bucket_metrics") or {}
+    cohorts = rep.get("cohort_metrics") or {}
+    arch = cohorts.get("archive") or {}
+    leg = cohorts.get("legacy") or {}
     m10 = b.get("main_ge10") or {}
     fq = b.get("frequent") or {}
     cm = b.get("common") or {}
@@ -99,38 +118,79 @@ def format_epoch_eval(rep: dict, best_meta: dict | None = None) -> list[str]:
         and best_meta.get("epoch") == rep["epoch"]
         and best_meta.get("checkpoint_sha256") == rep.get("checkpoint_sha256")
     )
-    star = "  ★ NEW BEST (best_main_ge10.pt)" if is_best else ""
-    lines = [
-        "=" * 108,
-        (
+    has_archive = bool(arch and arch.get("exact_1283"))
+    star = ("  ★ NEW BEST (best_archive.pt)" if has_archive else "  ★ NEW BEST (best_main_ge10.pt)") if is_best else ""
+    lines = ["=" * 114]
+    if has_archive:
+        ae = arch["exact_1283"]
+        asp = arch.get("species_431") or {}
+        aat = arch.get("attributes_at_025") or {}
+        ab = ae.get("buckets") or {}
+        am10 = ab.get("main_ge10") or {}
+        afq = ab.get("frequent") or {}
+        acm = ab.get("common") or {}
+        ar10 = ab.get("rare_10_19") or {}
+        at10 = ab.get("tail_lt10") or {}
+        lines.append(
+            f"[{clock(rep.get('at'))}] [VAL {rep['strategy']} Ep{rep['epoch']:02d}] "
+            f"Archive({arch.get('images', 0):,}无泄露) | "
+            f"Exact1283: mAP50={fmt_num(ae.get('mAP50'))}{fmt_delta(ae.get('mAP50'), OLD_A_ARCHIVE_BASE['mAP50'])} "
+            f"mAP95={fmt_num(ae.get('mAP50-95'))} "
+            f"wAP50={fmt_num(ae.get('wAP50'))}{fmt_delta(ae.get('wAP50'), OLD_A_ARCHIVE_BASE['wAP50'])}{star}"
+        )
+        if asp:
+            lines.append(
+                f"  Archive Species431: sp_mAP50={fmt_num(asp.get('mAP50'))}{fmt_delta(asp.get('mAP50'), OLD_A_ARCHIVE_BASE['sp_mAP50'])} "
+                f"sp_mAP95={fmt_num(asp.get('mAP50-95'))} "
+                f"sp_wAP50={fmt_num(asp.get('wAP50'))}{fmt_delta(asp.get('wAP50'), OLD_A_ARCHIVE_BASE['sp_wAP50'])} | "
+                f"Attr@0.25: GenderAcc={fmt_num(aat.get('gender_acc'))}({aat.get('gender_labeled', 0)}) "
+                f"AgeAcc={fmt_num(aat.get('age_acc'))}({aat.get('age_labeled', 0)})"
+            )
+        lines.append(
+            f"  Archive Buckets(mAP95/R): "
+            f"main>=10({am10.get('classes', 0)}c)={fmt_num(am10.get('mAP50-95'))}/{fmt_num(am10.get('recall'))} | "
+            f"freq={fmt_num(afq.get('mAP50-95'))} common={fmt_num(acm.get('mAP50-95'))} "
+            f"rare={fmt_num(ar10.get('mAP50-95'))} tail={fmt_num(at10.get('mAP50-95'))}"
+        )
+        if leg and leg.get("exact_1283"):
+            le = leg["exact_1283"]
+            lsp = leg.get("species_431") or {}
+            lines.append(
+                f"  Legacy({leg.get('images', 0):,}参考) | "
+                f"Exact: mAP50={fmt_num(le.get('mAP50'))} wAP50={fmt_num(le.get('wAP50'))} | "
+                f"Species431: sp_mAP50={fmt_num(lsp.get('mAP50'))} sp_wAP50={fmt_num(lsp.get('wAP50'))} | "
+                f"All({rep['images']:,}): mAP50={v['metrics/mAP50(B)']:.4f}"
+            )
+    else:
+        lines.append(
             f"[{clock(rep.get('at'))}] [VAL {rep['strategy']} Ep{rep['epoch']:02d}] "
             f"{rep['images']:,} imgs | "
             f"All: P={v['metrics/precision(B)']:.4f} R={v['metrics/recall(B)']:.4f} "
             f"mAP50={v['metrics/mAP50(B)']:.4f} mAP50-95={v['metrics/mAP50-95(B)']:.4f} | "
             f"wAP50={fmt_num(wt.get('mAP50'))} wAP95={fmt_num(wt.get('mAP50-95'))}{star}"
-        ),
-    ]
-    if b:
-        lines.append(
-            f"  Buckets (mAP50-95 / R): "
-            f"main>=10({m10.get('classes', 0)}c)={fmt_num(m10.get('mAP50-95'))}/{fmt_num(m10.get('recall'))} | "
-            f"freq(>1k)={fmt_num(fq.get('mAP50-95'))}/{fmt_num(fq.get('recall'))} | "
-            f"common(20-1k)={fmt_num(cm.get('mAP50-95'))}/{fmt_num(cm.get('recall'))} | "
-            f"rare(10-19)={fmt_num(r10.get('mAP50-95'))}/{fmt_num(r10.get('recall'))} | "
-            f"tail(<10)={fmt_num(t10.get('mAP50-95'))}/{fmt_num(t10.get('recall'))}"
         )
+        if b:
+            lines.append(
+                f"  Buckets (mAP50-95 / R): "
+                f"main>=10({m10.get('classes', 0)}c)={fmt_num(m10.get('mAP50-95'))}/{fmt_num(m10.get('recall'))} | "
+                f"freq(>1k)={fmt_num(fq.get('mAP50-95'))}/{fmt_num(fq.get('recall'))} | "
+                f"common(20-1k)={fmt_num(cm.get('mAP50-95'))}/{fmt_num(cm.get('recall'))} | "
+                f"rare(10-19)={fmt_num(r10.get('mAP50-95'))}/{fmt_num(r10.get('recall'))} | "
+                f"tail(<10)={fmt_num(t10.get('mAP50-95'))}/{fmt_num(t10.get('recall'))}"
+            )
     bh = rep.get("head_bias_health") or {}
     bg = bh.get("groups") or {}
     if bg:
         warn = "⚠️ COLLAPSE_WARNING" if bh.get("collapse_warning") else "OK"
+        nc_lbl = f"({bh.get('num_classes')}c)" if bh.get("num_classes") else ""
         lines.append(
-            f"  Head Bias [{warn}]: "
+            f"  Head Bias{nc_lbl} [{warn}]: "
             f"1-10={fmt_num((bg.get('train_1_10') or {}).get('mean'), 2)} | "
             f"11-50={fmt_num((bg.get('train_11_50') or {}).get('mean'), 2)} | "
-            f"added={fmt_num((bg.get('added_classes') or {}).get('mean'), 2)} | "
+            f"51-200={fmt_num((bg.get('train_51_200') or {}).get('mean'), 2)} | "
             f">10k={fmt_num((bg.get('train_gt10k') or {}).get('mean'), 2)}"
         )
-    lines.append("=" * 108)
+    lines.append("=" * 114)
     return lines
 
 

@@ -208,6 +208,11 @@ def evaluate(args, plan, experiment_digest, opts, root, count, output):
     import yaml
     from ultralytics import YOLO, settings
     from ultralytics.data import utils as dataset_utils
+    try:
+        import pbiomon_attr_head
+        pbiomon_attr_head.install_attr_criterion_hook()
+    except ImportError:
+        pass
 
     runtime = {"torch": torch.__version__, "cuda": torch.version.cuda, "ultralytics": ultralytics.__version__}
     if runtime != plan["runtime"] or not torch.cuda.is_available() or torch.cuda.device_count() != 1:

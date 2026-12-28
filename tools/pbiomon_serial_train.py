@@ -81,6 +81,13 @@ class SerialTraining:
         self.leader = next(iter(self.nodes))
         self.local_gpus = self.config["training"]["local_gpus"]
         self.world = len(self.nodes) * self.local_gpus
+        configured_strategies = self.config.get("strategies")
+        if configured_strategies is not None:
+            self.strategies = tuple(configured_strategies)
+            if not self.strategies or any(s not in STRATEGIES for s in self.strategies):
+                raise ValueError(f"Invalid strategies list: {self.strategies}")
+        else:
+            self.strategies = STRATEGIES
         if self.config["training"]["gpus"] != self.world:
             raise ValueError("The configured world size must cover every node's allocation")
         self.work.mkdir(parents=True, exist_ok=True)
@@ -165,8 +172,14 @@ class SerialTraining:
         _, sizes = verify_dataset(local, purpose)
         if sizes != loader["split_sizes"]:
             raise ValueError("Replica split sizes differ from the verified loader")
+        has_derived = bool(self.derived_sync_dirs())
         for split, row in loader["verified_label_caches"].items():
-            check_file(directory / "labels" / (split + ".cache"), row["sha256"])
+            cache_path = directory / "labels" / (split + ".cache")
+            if has_derived:
+                if not cache_path.is_file():
+                    raise ValueError(f"Missing label cache: {cache_path}")
+            else:
+                check_file(cache_path, row["sha256"])
 
     def preseed_matches(self, incoming, catalog):
         if not catalog:
@@ -350,9 +363,10 @@ class SerialTraining:
         """Collect unique derived train_manifest / copy-paste directories under self.root to replicate."""
         seen = []
         training = self.config.get("training", {})
-        for strategy in STRATEGIES:
-            opts = strategy_training_options(training, strategy)
-            spec = opts.get("train_manifest")
+        overrides = training.get("strategy_overrides", {})
+        for strategy in self.strategies:
+            override = overrides.get(strategy, {})
+            spec = override.get("train_manifest", training.get("train_manifest"))
             if not spec:
                 continue
             receipt_path = check_file(Path(spec["receipt"]).resolve(), spec["sha256"])
@@ -457,13 +471,14 @@ class SerialTraining:
         training = self.config["training"]
         report = {"dataset": spec, "split_sizes": loader["split_sizes"], "experiment_sha256": digest,
                   "strategies": {}}
-        for strategy in STRATEGIES:
+        for strategy in self.strategies:
             run = self.run_dir({"experiment_sha256": digest, "strategy": strategy})
             attained = run / "training-status.json"
             if (status := optional_json(attained)) and status["status"] == "complete":
                 report["strategies"][strategy] = self.verify_completed(run, digest)
                 continue
-            batch, failures = training["batch"], 0
+            override = training.get("strategy_overrides", {}).get(strategy, {})
+            batch, failures = int(override.get("batch", training["batch"])), 0
             while True:
                 active = optional_json(active_path)
                 if active and active["strategy"] == strategy and active["experiment_sha256"] == digest:
@@ -486,7 +501,7 @@ class SerialTraining:
                 failures += 1
                 batch = job["batch"]
                 if re.search(r"out of memory|OutOfMemoryError", error, re.IGNORECASE) and batch > self.world:
-                    batch = max(self.world, (batch // (2 * self.world)) * self.world)
+                    batch = max(self.world, batch - 2 * self.world if batch > 4 * self.world else (batch // (2 * self.world)) * self.world)
                     self.event("retry_smaller_microbatch", strategy=strategy, batch=batch)
                 elif failures > 2:
                     raise RuntimeError(f"{strategy} failed repeatedly. See the latest attempt logs.")
@@ -494,7 +509,7 @@ class SerialTraining:
                     self.event("retry_failed_attempt", strategy=strategy, attempt=job["id"])
                 time.sleep(WAIT_SECONDS)
         write_json(self.work / "comparison-results.json", report)
-        self.signal("complete", experiment_sha256=digest, dataset=spec, strategies=list(STRATEGIES))
+        self.signal("complete", experiment_sha256=digest, dataset=spec, strategies=list(self.strategies))
 
     def verify_completed(self, run, digest):
         status = read_json(run / "training-status.json")

@@ -36,11 +36,11 @@ def _create_mini_frozen_dataset(root: Path, *, with_real_images: bool = False):
         (root / sub).mkdir(parents=True, exist_ok=True)
 
     classes = [
-        {"id": 0, "name": "人类"},
-        {"id": 1, "name": "稀缺白天物种成体"},
-        {"id": 2, "name": "稀缺夜间物种成体"},
-        {"id": 3, "name": "常规物种成体"},
-        {"id": 4, "name": "头部物种成体"},
+        {"id": 0, "name": "人类", "species": "人类", "gender": None, "age": None},
+        {"id": 1, "name": "稀缺白天物种成体", "species": "稀缺白天物种", "gender": None, "age": "成体"},
+        {"id": 2, "name": "稀缺夜间物种成体", "species": "稀缺夜间物种", "gender": None, "age": "成体"},
+        {"id": 3, "name": "常规物种成体", "species": "常规物种", "gender": None, "age": "成体"},
+        {"id": 4, "name": "头部物种成体", "species": "头部物种", "gender": None, "age": "成体"},
     ]
 
     if with_real_images:
@@ -185,8 +185,38 @@ class TestTrainingPolicyAndMetrics(unittest.TestCase):
         resolved = strategy_training_options(safe, "A")
         self.assertEqual(resolved["optimizer"], "AdamW")
         self.assertEqual(resolved["warmup_bias_lr"], 0.0)
+        self.assertTrue(resolved["protected_adamw"])
+        self.assertFalse(resolved["free_bias"])
         self.assertEqual(default_close_mosaic(4), 0)
         self.assertEqual(default_close_mosaic(20), 3)
+
+    def test_v3_attr_film_and_free_bias_options(self):
+        cfg = {
+            "optimizer": "AdamW",
+            "epochs": 80,
+            "lr0": 0.0005,
+            "warmup_bias_lr": 0.0,
+            "attr_head": True,
+            "use_film": True,
+            "c_attr": 96,
+            "sp_emb_dim": 64,
+            "free_bias": True,
+            "erasing": 0.35,
+            "mixup": 0.05,
+            "degrees": 5.0,
+            "select_on_archive": True,
+        }
+        resolved = strategy_training_options(cfg, "B")
+        self.assertTrue(resolved["attr_head"])
+        self.assertTrue(resolved["use_film"])
+        self.assertEqual(resolved["c_attr"], 96)
+        self.assertEqual(resolved["sp_emb_dim"], 64)
+        self.assertTrue(resolved["free_bias"])
+        self.assertFalse(resolved["protected_adamw"])
+        self.assertAlmostEqual(resolved["erasing"], 0.35)
+        self.assertAlmostEqual(resolved["mixup"], 0.05)
+        self.assertAlmostEqual(resolved["degrees"], 5.0)
+        self.assertTrue(resolved["select_on_archive"])
 
     def test_bucket_metrics_computation(self):
         # 4 classes spanning tail<10 (id=1), rare_10_19 (id=2), common (id=3), frequent (id=4)
@@ -328,6 +358,7 @@ class TestRFSSplitBuilder(unittest.TestCase):
             })
             fleet = SerialTraining(cfg_path)
             self.assertEqual(fleet.world, 16)
+            self.assertEqual(fleet.strategies, ("A", "B", "C"))
             dirs = fleet.derived_sync_dirs()
             self.assertEqual(
                 dirs,
@@ -336,6 +367,43 @@ class TestRFSSplitBuilder(unittest.TestCase):
                     Path("serial-training/derived/rfs_bc"),
                 ],
             )
+
+            # Custom strategies subset (e.g. V3 running only strategy B)
+            cfg_b = root / "config_b.json"
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_data["strategies"] = ["B"]
+            write_json(cfg_b, cfg_data)
+            fleet_b = SerialTraining(cfg_b)
+            self.assertEqual(fleet_b.strategies, ("B",))
+            self.assertEqual(fleet_b.derived_sync_dirs(), [Path("serial-training/derived/rfs_bc")])
+
+            cfg_bad = root / "config_bad.json"
+            cfg_data["strategies"] = ["Z"]
+            write_json(cfg_bad, cfg_data)
+            with self.assertRaises(ValueError):
+                SerialTraining(cfg_bad)
+
+    def test_species_level_rfs_aggregates_same_species_suffixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frozen = _create_mini_frozen_dataset(root / "frozen", with_real_images=False)
+            # Rewrite classes.json so class 1 and class 4 share one species -> species count = 5002 (no repeat!)
+            classes = json.loads((frozen / "classes.json").read_text(encoding="utf-8"))
+            classes[1]["species"] = "头部物种"
+            classes[1]["gender"] = "雄性"
+            write_json(frozen / "classes.json", classes)
+            receipt = json.loads((frozen / "receipt.json").read_text(encoding="utf-8"))
+            receipt["files"]["classes.json"] = checksum(frozen / "classes.json")
+            write_json(frozen / "receipt.json", receipt)
+
+            _, r_cls = build_rfs_split(frozen, root / "rfs_cls", threshold=80, max_repeat=5, seed=0, species_level=False)
+            _, r_sp = build_rfs_split(frozen, root / "rfs_sp", threshold=80, max_repeat=5, seed=0, species_level=True)
+            self.assertFalse(r_cls["params"]["species_level"])
+            self.assertTrue(r_sp["params"]["species_level"])
+            # Under class-level RFS, class 1 (2 imgs) repeats 5x (+8 extra on 2 imgs).
+            # Under species-level RFS, class 1 shares species with class 4 (5002 imgs), so only class 2 repeats 5x (+4 extra).
+            self.assertEqual(r_cls["rfs_extra_entries"], 12)
+            self.assertEqual(r_sp["rfs_extra_entries"], 4)
 
 
 @unittest.skipUnless(HAS_CV2, "requires opencv-python and numpy")
@@ -474,10 +542,147 @@ class TestTrainingWatcher(unittest.TestCase):
             text = log_file.read_text(encoding="utf-8")
             self.assertIn("[TRAIN A Ep01] | step 200/3700", text)
             self.assertIn("box_loss=1.1200", text)
-            self.assertIn("bias(1-10)=-6.12[ok]", text)
+            self.assertIn("bias(1-10)=-6.12/gt10k=-4.20[ok]", text)
             self.assertIn("[VAL A Ep01] 78,289 imgs", text)
             self.assertIn("NEW BEST (best_main_ge10.pt)", text)
             self.assertIn("main>=10(495c)=0.5300/0.6600", text)
+
+            # Archive-cohort formatting (V2/V3 leak-free archive reporting)
+            arch_eval = dict(eval_row)
+            arch_eval["strategy"] = "B"
+            arch_eval["cohort_metrics"] = {
+                "archive": {
+                    "images": 20245,
+                    "exact_1283": {
+                        "mAP50": 0.4512, "mAP50-95": 0.3601, "wAP50": 0.6789,
+                        "buckets": {"main_ge10": {"classes": 320, "mAP50-95": 0.39, "recall": 0.58}},
+                    },
+                    "species_431": {"mAP50": 0.5910, "mAP50-95": 0.4810, "wAP50": 0.8510},
+                    "attributes_at_025": {"gender_acc": 0.7812, "gender_labeled": 1200, "age_acc": 0.8920, "age_labeled": 4500},
+                },
+                "legacy": {
+                    "images": 58044,
+                    "exact_1283": {"mAP50": 0.5500, "wAP50": 0.7200},
+                    "species_431": {"mAP50": 0.6500, "wAP50": 0.8800},
+                },
+            }
+            arch_lines = "\n".join(watcher.format_epoch_eval(arch_eval, {"epoch": 1, "checkpoint_sha256": "b" * 64}))
+            self.assertIn("Archive(20,245无泄露)", arch_lines)
+            self.assertIn("NEW BEST (best_archive.pt)", arch_lines)
+            self.assertIn("Archive Species431: sp_mAP50=0.5910", arch_lines)
+            self.assertIn("GenderAcc=0.7812(1200)", arch_lines)
+            self.assertIn("Legacy(58,044参考)", arch_lines)
+
+
+@unittest.skipUnless(HAS_TORCH_ULTRALYTICS, "requires torch and ultralytics")
+class TestAttrHeadV2AndV3(unittest.TestCase):
+    def _sample_registry(self):
+        return [
+            {"id": 0, "name": "人类", "species": "人类", "gender": None, "age": None},
+            {"id": 1, "name": "赤狐成体", "species": "赤狐", "gender": None, "age": "成体"},
+            {"id": 2, "name": "赤狐雄性成体", "species": "赤狐", "gender": "雄性", "age": "成体"},
+            {"id": 3, "name": "赤狐雌性成体", "species": "赤狐", "gender": "雌性", "age": "成体"},
+            {"id": 4, "name": "赤狐亚成体", "species": "赤狐", "gender": None, "age": "亚成体"},
+            {"id": 5, "name": "斑羚成体", "species": "斑羚", "gender": None, "age": "成体"},
+        ]
+
+    def test_v2_and_v3_film_forward_loss_and_checkpoint_roundtrip(self):
+        import torch
+        from ultralytics.nn.tasks import DetectionModel
+        import pbiomon_attr_head as ah
+
+        registry = self._sample_registry()
+        schema = ah.build_attribute_schema(registry)
+        self.assertEqual(schema["nc"], 6)
+        self.assertEqual(schema["nc_sp"], 3)
+        sp_counts = ah.aggregate_species_train_counts(
+            {"0": 100, "1": 10, "2": 5, "3": 4, "4": 1, "5": 50}, schema["cls_to_sp"], schema["nc_sp"]
+        )
+        self.assertEqual(sum(sp_counts.values()), 170)
+
+        # Duplicate tuple must raise
+        bad_reg = registry + [{"id": 6, "name": "dup", "species": "斑羚", "gender": None, "age": "成体"}]
+        with self.assertRaises(ValueError):
+            ah.build_attribute_schema(bad_reg)
+
+        for use_film, free_bias, c_attr in [(False, False, 128), (True, True, 96)]:
+            model = DetectionModel(cfg="yolo11n.yaml", nc=6, verbose=False)
+            info = ah.upgrade_model_to_attr_detect(
+                model, registry, {"0": 100, "1": 10, "2": 5, "3": 4, "4": 1, "5": 50},
+                total_train_images=170, seed=0,
+                use_film=use_film, c_attr=c_attr, sp_emb_dim=64, free_bias=free_bias,
+            )
+            self.assertEqual(info["nc"], 6)
+            self.assertEqual(info["nc_sp"], 3)
+            self.assertEqual(info["use_film"], use_film)
+
+            head = model.model[-1]
+            self.assertIsInstance(head, ah.AttrDetect)
+            if use_film:
+                self.assertTrue(hasattr(head, "cv3_attr_stem"))
+                self.assertTrue(hasattr(head, "gender_film"))
+                self.assertTrue(hasattr(head, "age_film"))
+
+            # Eval forward: shape (B, 4+nc, N) and probabilities in [0, 1]
+            model.eval()
+            x = torch.randn(2, 3, 128, 128)
+            with torch.no_grad():
+                out = model(x)
+            y = out[0] if isinstance(out, tuple) else out
+            self.assertEqual(y.shape[0], 2)
+            self.assertEqual(y.shape[1], 4 + 6)
+            probs = y[:, 4:, :]
+            self.assertGreaterEqual(float(probs.min()), 0.0)
+            self.assertLessEqual(float(probs.max()), 1.0 + 1e-5)
+
+            # Train forward + AttrDetectionLoss backward
+            from types import SimpleNamespace
+            model.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5)
+            model.train()
+            criterion = model.init_criterion()
+            self.assertIsInstance(criterion, ah.AttrDetectionLoss)
+            preds = model(x)
+            batch = {
+                "batch_idx": torch.tensor([0.0, 0.0, 1.0]),
+                "cls": torch.tensor([[2.0], [4.0], [5.0]]),
+                "bboxes": torch.tensor([[0.5, 0.5, 0.3, 0.3], [0.25, 0.25, 0.2, 0.2], [0.6, 0.6, 0.25, 0.25]]),
+            }
+            loss, loss_items = criterion(preds, batch)
+            if isinstance(loss_items, dict):
+                self.assertEqual(len(loss_items), 4)
+                self.assertTrue(any("attr" in k for k in loss_items))
+            else:
+                self.assertEqual(loss_items.numel(), 4)
+            self.assertTrue(torch.isfinite(loss.sum()))
+            loss.sum().backward()
+            if use_film:
+                self.assertIsNotNone(head.sp_emb_proj[0].weight.grad)
+                self.assertIsNotNone(head.gender_film.weight.grad)
+                self.assertIsNotNone(head.age_film.weight.grad)
+
+            # Optimizer & bias clamp
+            if not free_bias:
+                opt = ah.build_protected_adamw(model, lr=5e-4, cls_bias_eps=1e-2)
+                self.assertEqual(len(opt.param_groups), 4)
+                with torch.no_grad():
+                    head.cv3[0][-1].bias.fill_(-20.0)
+                ah.clamp_species_cls_bias(model)
+                self.assertGreaterEqual(float(head.cv3[0][-1].bias.min()), ah.CLS_BIAS_FLOOR - 1e-6)
+
+            # Checkpoint roundtrip
+            model.eval()
+            with torch.no_grad():
+                y_pre = model(x)
+                y_pre = y_pre[0] if isinstance(y_pre, tuple) else y_pre
+            with tempfile.TemporaryDirectory() as tmp:
+                ckpt = Path(tmp) / f"model_film_{use_film}.pt"
+                torch.save({"model": model}, ckpt)
+                loaded = torch.load(ckpt, map_location="cpu", weights_only=False)["model"]
+                loaded.eval()
+                with torch.no_grad():
+                    y2 = loaded(x)
+                    y2 = y2[0] if isinstance(y2, tuple) else y2
+                self.assertTrue(torch.allclose(y_pre, y2, atol=1e-5))
 
 
 if __name__ == "__main__":

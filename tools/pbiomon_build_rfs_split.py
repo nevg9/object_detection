@@ -70,7 +70,8 @@ def load_verified_copypaste(receipt_path, expected_dataset_sha256):
     return extra_rows, checksum(receipt_path), seal
 
 
-def build_rfs_split(frozen_dir, out_dir, *, threshold=80, max_repeat=5, seed=0, copypaste_receipt=None):
+def build_rfs_split(frozen_dir, out_dir, *, threshold=80, max_repeat=5, seed=0, copypaste_receipt=None,
+                    species_level=False):
     frozen_root = Path(frozen_dir).resolve()
     out_root = Path(out_dir).resolve()
     if out_root == frozen_root or frozen_root in out_root.parents:
@@ -91,7 +92,17 @@ def build_rfs_split(frozen_dir, out_dir, *, threshold=80, max_repeat=5, seed=0, 
     train_class_counts = class_counts["train"]["images"]
     classes = json.loads((frozen_root / "classes.json").read_bytes())
     names = {int(row["id"]): row["name"] for row in classes}
-    factors = compute_class_repeat_factors(train_class_counts, threshold, max_repeat)
+    if species_level:
+        species_names = sorted({str(row["species"]) for row in classes})
+        sp_to_id = {sp: i for i, sp in enumerate(species_names)}
+        cid_to_sp = {int(row["id"]): sp_to_id[str(row["species"])] for row in classes}
+        sp_counts = Counter()
+        for cid_str, cnt in train_class_counts.items():
+            sp_counts[cid_to_sp[int(cid_str)]] += int(cnt)
+        sp_factors = compute_class_repeat_factors({str(k): v for k, v in sp_counts.items()}, threshold, max_repeat)
+        factors = {cid: sp_factors.get(cid_to_sp[cid], 1) for cid in names}
+    else:
+        factors = compute_class_repeat_factors(train_class_counts, threshold, max_repeat)
 
     expected_train = [
         str(local_child(frozen_root, line.strip()))
@@ -201,6 +212,7 @@ def build_rfs_split(frozen_dir, out_dir, *, threshold=80, max_repeat=5, seed=0, 
             "threshold": int(threshold),
             "max_repeat": int(max_repeat),
             "seed": int(seed),
+            "species_level": bool(species_level),
         },
         "base_train_images": len(seen),
         "base_background_images": base_background_images,
@@ -226,12 +238,13 @@ def main():
     parser.add_argument("--max-repeat", type=int, default=5, help="Maximum repeat factor r_max (A: 5, B/C: 8)")
     parser.add_argument("--seed", type=int, default=0, help="Deterministic shuffle seed")
     parser.add_argument("--copypaste-receipt", type=Path, default=None, help="Optional rare copy-paste receipt.json")
+    parser.add_argument("--species-level", action="store_true", help="Compute repeat factors from 431 species counts")
     args = parser.parse_args()
     os.umask(0o077)
     receipt_out, receipt = build_rfs_split(
         args.frozen, args.out,
         threshold=args.threshold, max_repeat=args.max_repeat, seed=args.seed,
-        copypaste_receipt=args.copypaste_receipt,
+        copypaste_receipt=args.copypaste_receipt, species_level=args.species_level,
     )
     print(
         f"{checksum(receipt_out)}  {receipt_out} "

@@ -84,6 +84,22 @@ def strategy_training_options(training, strategy):
         "erasing": float(merged.get("erasing", 0.0)),
         "mixup": float(merged.get("mixup", 0.0)),
         "mosaic": float(merged.get("mosaic", 1.0)),
+        "copy_paste": float(merged.get("copy_paste", 0.0)),
+        "degrees": float(merged.get("degrees", 0.0)),
+        "translate": float(merged.get("translate", 0.1)),
+        "scale": float(merged.get("scale", 0.5)),
+        "fliplr": float(merged.get("fliplr", 0.5)),
+        "hsv_h": float(merged.get("hsv_h", 0.015)),
+        "hsv_s": float(merged.get("hsv_s", 0.7)),
+        "hsv_v": float(merged.get("hsv_v", 0.4)),
+        "attr_head": bool(merged.get("attr_head", False)),
+        "use_film": bool(merged.get("use_film", False)),
+        "c_attr": int(merged.get("c_attr", 128)),
+        "sp_emb_dim": int(merged.get("sp_emb_dim", 64)),
+        "free_bias": bool(merged.get("free_bias", False)),
+        "protected_adamw": bool(merged.get("protected_adamw", optimizer == "AdamW" and not bool(merged.get("free_bias", False)))),
+        "cls_bias_eps": float(merged.get("cls_bias_eps", 1e-2)),
+        "select_on_archive": bool(merged.get("select_on_archive", True)),
     })
     return merged
 
@@ -170,6 +186,7 @@ def extract_validator_bucket_metrics(validator, train_class_counts):
 
 def compute_head_bias_health(model, train_class_counts, *, legacy_class_count=1167,
                              added_class_ids=None,
+                             species_class_counts=None,
                              collapse_threshold=BIAS_COLLAPSE_WARNING_THRESHOLD):
     import torch
 
@@ -187,18 +204,26 @@ def compute_head_bias_health(model, train_class_counts, *, legacy_class_count=11
     mean_bias = torch.stack(biases, dim=0).mean(dim=0)
     nc = int(mean_bias.numel())
 
+    # If using AttrDetect (species head), match counts by species_class_counts
+    effective_counts = train_class_counts
+    use_species_mode = False
+    if species_class_counts is not None and nc == len(species_class_counts):
+        effective_counts = species_class_counts
+        use_species_mode = True
+
     groups = {
-        "train_1_10": [i for i in range(nc) if 1 <= int(train_class_counts.get(str(i), 0)) <= 10],
-        "train_11_50": [i for i in range(nc) if 11 <= int(train_class_counts.get(str(i), 0)) <= 50],
-        "train_51_200": [i for i in range(nc) if 51 <= int(train_class_counts.get(str(i), 0)) <= 200],
-        "train_gt10k": [i for i in range(nc) if int(train_class_counts.get(str(i), 0)) > 10000],
+        "train_1_10": [i for i in range(nc) if 1 <= int(effective_counts.get(str(i), 0)) <= 10],
+        "train_11_50": [i for i in range(nc) if 11 <= int(effective_counts.get(str(i), 0)) <= 50],
+        "train_51_200": [i for i in range(nc) if 51 <= int(effective_counts.get(str(i), 0)) <= 200],
+        "train_gt10k": [i for i in range(nc) if int(effective_counts.get(str(i), 0)) > 10000],
     }
-    if added_class_ids is not None:
-        valid_added = sorted(int(i) for i in added_class_ids if 0 <= int(i) < nc)
-        if valid_added:
-            groups["added_classes"] = valid_added
-    elif nc > legacy_class_count:
-        groups["added_classes"] = list(range(legacy_class_count, nc))
+    if not use_species_mode:
+        if added_class_ids is not None:
+            valid_added = sorted(int(i) for i in added_class_ids if 0 <= int(i) < nc)
+            if valid_added:
+                groups["added_classes"] = valid_added
+        elif nc > legacy_class_count:
+            groups["added_classes"] = list(range(legacy_class_count, nc))
 
     stats = {}
     for name, indices in groups.items():
@@ -402,12 +427,25 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     os.environ["YOLO_CONFIG_DIR"] = str(run / "config" / str(rank))
     os.environ["MPLCONFIGDIR"] = str(run / "matplotlib" / str(rank))
 
+    import copy as copy_mod
+    import cv2
+    import numpy as np
     import torch
+    import torchvision
     import ultralytics
     import yaml
     from ultralytics import YOLO, settings
     from ultralytics.data import utils as dataset_utils
-    from ultralytics.models.yolo.detect import DetectionTrainer
+    from ultralytics.models.yolo.detect import DetectionTrainer, DetectionValidator
+    from ultralytics.utils import RANK as ULTRA_RANK
+    from ultralytics.utils.metrics import box_iou
+    import pbiomon_attr_head
+
+    # Prevent OpenCV thread oversubscription on 32-core 8-GPU nodes and enable TensorCore autotuning for fixed 640px.
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
+    torch.backends.cudnn.benchmark = True
+    pbiomon_attr_head.install_attr_criterion_hook()
 
     requested = experiment["runtime"]
     runtime = {
@@ -450,12 +488,19 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         raise ValueError("Dataset class IDs must be contiguous")
     registry = None
     added_class_ids = None
+    attr_schema = None
+    sp_train_counts = None
     if purpose == "comparison":
         registry = json.loads(data.with_name("classes.json").read_bytes())
         if [(row["id"], row["name"]) for row in registry] != sorted(names.items()):
             raise ValueError("Class registry and dataset YAML disagree")
         if registry and any("source_legacy_id" in row for row in registry):
             added_class_ids = [int(row["id"]) for row in registry if row.get("source_legacy_id") is None]
+        if registry and any("species" in row for row in registry):
+            attr_schema = pbiomon_attr_head.build_attribute_schema(registry)
+            sp_train_counts = pbiomon_attr_head.aggregate_species_train_counts(
+                train_class_counts, attr_schema["cls_to_sp"], attr_schema["nc_sp"]
+            )
 
     expected_train_count = counts["train"]
     effective_data = data
@@ -486,19 +531,133 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             # Ensure non-leader workers on other nodes also have their local derived-data.yaml.
             write_json(effective_data, derived_def)
 
-    trainer_type = None
-    if external:
-        class ClusterDetectionTrainer(DetectionTrainer):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
+    split_validator_cls = None
+    if attr_schema is not None:
+        _cls_to_sp_list = attr_schema["cls_to_sp"]
+        _cls_to_g_list = attr_schema["cls_to_g"]
+        _cls_to_a_list = attr_schema["cls_to_a"]
+
+        class PbiomonSplitValidator(DetectionValidator):
+            def init_metrics(self, model):
+                super().init_metrics(model)
+                self._im_is_archive = []
+                self._sp_stats = {"tp": [], "conf": [], "pred_cls": [], "target_cls": []}
+                self._attr_counts = []
+                self.cohort_metrics = None
+                self._cls_to_sp_t = torch.tensor(_cls_to_sp_list, dtype=torch.long, device=self.device)
+                self._cls_to_g_t = torch.tensor(_cls_to_g_list, dtype=torch.long, device=self.device)
+                self._cls_to_a_t = torch.tensor(_cls_to_a_list, dtype=torch.long, device=self.device)
+
+            def update_metrics(self, preds, batch):
+                super().update_metrics(preds, batch)
+                im_files = batch.get("im_file") or []
+                for si, pred in enumerate(preds):
+                    fname = Path(im_files[si]).name if si < len(im_files) else ""
+                    self._im_is_archive.append(not fname.startswith("legacy_"))
+                    pbatch = self._prepare_batch(si, batch)
+                    predn = self._prepare_pred(pred)
+                    gt_cls = pbatch["cls"].long()
+                    gt_sp = self._cls_to_sp_t[gt_cls] if len(gt_cls) else gt_cls
+                    if len(predn["cls"]):
+                        p_cls = predn["cls"].long()
+                        p_sp = self._cls_to_sp_t[p_cls]
+                        keep = torchvision.ops.batched_nms(predn["bboxes"], predn["conf"], p_sp, 0.7)
+                        sp_predn = {
+                            "bboxes": predn["bboxes"][keep],
+                            "conf": predn["conf"][keep],
+                            "cls": p_sp[keep].to(predn["cls"].dtype),
+                        }
+                        kept_raw_cls = p_cls[keep]
+                    else:
+                        sp_predn = {"bboxes": predn["bboxes"], "conf": predn["conf"], "cls": predn["cls"]}
+                        kept_raw_cls = predn["cls"].long()
+                    sp_pbatch = {**pbatch, "cls": gt_sp.to(pbatch["cls"].dtype)}
+                    sp_stat = self._process_batch(sp_predn, sp_pbatch)
+                    _to_np = lambda t: t.detach().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
+                    self._sp_stats["tp"].append(_to_np(sp_stat["tp"]))
+                    self._sp_stats["conf"].append(_to_np(sp_predn["conf"]))
+                    self._sp_stats["pred_cls"].append(_to_np(sp_predn["cls"]))
+                    self._sp_stats["target_cls"].append(_to_np(sp_pbatch["cls"]))
+
+                    # Attribute accuracy @ conf>=0.25 & IoU>=0.50 on species-matched boxes
+                    g_ok = g_tot = a_ok = a_tot = 0
+                    if len(gt_cls) and len(kept_raw_cls):
+                        c_keep = sp_predn["conf"] >= 0.25
+                        if c_keep.any():
+                            pb = sp_predn["bboxes"][c_keep]
+                            pc = kept_raw_cls[c_keep]
+                            psp = sp_predn["cls"][c_keep].long()
+                            ious = box_iou(pbatch["bboxes"], pb)  # (N_gt, N_pred)
+                            same_sp = gt_sp.unsqueeze(1) == psp.unsqueeze(0)
+                            ious_same = ious * same_sp.to(ious.dtype)
+                            best_iou, best_j = ious_same.max(dim=1)
+                            matched = best_iou >= 0.50
+                            if matched.any():
+                                m_gt_cls = gt_cls[matched]
+                                m_pr_cls = pc[best_j[matched]]
+                                gt_g = self._cls_to_g_t[m_gt_cls]
+                                pr_g = self._cls_to_g_t[m_pr_cls]
+                                mg = gt_g > 0
+                                g_tot = int(mg.sum().item())
+                                g_ok = int((pr_g[mg] == gt_g[mg]).sum().item()) if g_tot else 0
+                                gt_a = self._cls_to_a_t[m_gt_cls]
+                                pr_a = self._cls_to_a_t[m_pr_cls]
+                                ma = gt_a > 0
+                                a_tot = int(ma.sum().item())
+                                a_ok = int((pr_a[ma] == gt_a[ma]).sum().item()) if a_tot else 0
+                    self._attr_counts.append((g_ok, g_tot, a_ok, a_tot))
+
+            def gather_stats(self):
+                super().gather_stats()
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    payload = (self._im_is_archive, self._sp_stats, self._attr_counts)
+                    if ULTRA_RANK == 0:
+                        gathered = [None] * torch.distributed.get_world_size()
+                        torch.distributed.gather_object(payload, gathered, dst=0)
+                        merged_arch, merged_attr = [], []
+                        merged_sp = {"tp": [], "conf": [], "pred_cls": [], "target_cls": []}
+                        for im_a, sp_d, at_l in gathered:
+                            merged_arch.extend(im_a)
+                            merged_attr.extend(at_l)
+                            for k in merged_sp:
+                                merged_sp[k].extend(sp_d[k])
+                        self._im_is_archive = merged_arch
+                        self._sp_stats = merged_sp
+                        self._attr_counts = merged_attr
+                    else:
+                        torch.distributed.gather_object(payload, None, dst=0)
+                        self._im_is_archive = []
+                        self._sp_stats = {"tp": [], "conf": [], "pred_cls": [], "target_cls": []}
+                        self._attr_counts = []
+
+            def get_stats(self):
+                if ULTRA_RANK in (-1, 0):
+                    self.cohort_metrics = pbiomon_attr_head.compute_split_cohort_report(
+                        self.metrics.stats,
+                        self._sp_stats,
+                        self._im_is_archive,
+                        self._attr_counts,
+                        train_class_counts,
+                        sp_train_counts,
+                        compute_bucket_metrics,
+                    )
+                return super().get_stats()
+
+        split_validator_cls = PbiomonSplitValidator
+
+    class PbiomonDetectionTrainer(DetectionTrainer):
+        def __init__(self, *t_args, **t_kwargs):
+            super().__init__(*t_args, **t_kwargs)
+            if external:
                 self.world_size = gpus
 
-            def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
-                if mode == "val" and report_test_each_epoch:
-                    batch_size = min(batch_size, TEST_BATCH_PER_GPU)
-                return super().get_dataloader(dataset_path, batch_size, rank, mode)
+        def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
+            if external and mode == "val" and report_test_each_epoch:
+                batch_size = min(batch_size, TEST_BATCH_PER_GPU)
+            return super().get_dataloader(dataset_path, batch_size, rank, mode)
 
-            def _setup_ddp(self):
+        def _setup_ddp(self):
+            if external:
                 # LOCAL_RANK addresses the local CUDA mask, RANK the global NCCL group.
                 torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
                 self.device = torch.device("cuda", torch.cuda.current_device())
@@ -507,13 +666,54 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                     backend="nccl", timeout=dt.timedelta(minutes=20),
                     rank=rank, world_size=gpus,
                 )
+            else:
+                super()._setup_ddp()
 
-            def final_eval(self):
+        def final_eval(self):
+            if external:
                 # The last epoch already evaluates the test loader on every rank.
                 # The standalone best.pt recheck invokes DDP metric collection on rank zero alone.
                 pass
+            else:
+                super().final_eval()
 
-        trainer_type = ClusterDetectionTrainer
+        def get_model(self, cfg=None, weights=None, verbose=True):
+            target = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
+            if options["attr_head"] and registry is not None:
+                info = pbiomon_attr_head.upgrade_model_to_attr_detect(
+                    target, registry, train_class_counts, counts["train"], seed=options["seed"],
+                    use_film=options["use_film"], c_attr=options["c_attr"],
+                    sp_emb_dim=options["sp_emb_dim"], free_bias=options["free_bias"],
+                )
+                if leader and not info.get("already_upgraded"):
+                    write_json(run / "attr-head.json", {
+                        "nc": info["nc"],
+                        "nc_sp": info["nc_sp"],
+                        "use_film": info.get("use_film"),
+                        "c_attr": info.get("c_attr"),
+                        "sp_emb_dim": info.get("sp_emb_dim"),
+                        "free_bias": info.get("free_bias"),
+                        "channels": info["channels"],
+                        "species_with_gender": info["species_with_gender"],
+                        "species_with_age": info["species_with_age"],
+                    })
+            return target
+
+        def build_optimizer(self, model, name="auto", lr=0.001, momentum=0.9, decay=1e-5, iterations=1e5):
+            if options["optimizer"] == "AdamW" and options["protected_adamw"] and not options["free_bias"]:
+                return pbiomon_attr_head.build_protected_adamw(
+                    model, lr=lr, momentum=momentum, decay=decay, cls_bias_eps=options["cls_bias_eps"]
+                )
+            return super().build_optimizer(model, name=name, lr=lr, momentum=momentum, decay=decay, iterations=iterations)
+
+        def get_validator(self):
+            if split_validator_cls is not None:
+                return split_validator_cls(
+                    self.test_loader, save_dir=self.save_dir, args=copy_mod.copy(self.args), _callbacks=self.callbacks
+                )
+            return super().get_validator()
+
+    trainer_type = PbiomonDetectionTrainer
     if args.resume:
         checkpoint, previous = continuation(run, experiment_digest, options["epochs"])
         model = YOLO(str(checkpoint), task="detect")
@@ -527,7 +727,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             raise ValueError("Resume checkpoint does not contain the expected data and training state")
     else:
         model = YOLO(str(initial), task="detect")
-        if args.strategy == "A":
+        if args.strategy == "A" and not options["attr_head"]:
             old_names = model.names
             has_explicit_mapping = bool(registry) and any("source_legacy_id" in row for row in registry)
             if has_explicit_mapping:
@@ -634,29 +834,20 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         })
 
     best_tracker_path = run / "weights" / "best_main_ge10.json"
+    best_archive_path = run / "weights" / "best_archive.json"
+    best_archive_sp_path = run / "weights" / "best_archive_species.json"
 
-    def maybe_update_best_main(epoch, bucket_metrics, checkpoint_path, checkpoint_digest):
-        if not leader or not bucket_metrics or not checkpoint_path.is_file():
-            return
-        primary = bucket_metrics.get("main_ge10") or {}
-        metric_name = "main_ge10.mAP50-95"
-        score = primary.get("mAP50-95")
-        if score is None:
-            metric_name = "all.mAP50-95"
-            score = (bucket_metrics.get("all") or {}).get("mAP50-95")
-        if score is None or not math.isfinite(score):
-            return
-        previous_best = json.loads(best_tracker_path.read_bytes()) if best_tracker_path.is_file() else None
+    def _save_best_ckpt(tracker_path, weights_path, epoch, metric_name, score, checkpoint_path, checkpoint_digest, extra):
+        previous_best = json.loads(tracker_path.read_bytes()) if tracker_path.is_file() else None
         if previous_best is not None and float(previous_best["metric_value"]) >= float(score):
-            return
-        best_weights = run / "weights" / "best_main_ge10.pt"
-        best_weights.parent.mkdir(parents=True, exist_ok=True)
-        temporary = best_weights.with_name("." + best_weights.name + ".tmp")
+            return False
+        weights_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = weights_path.with_name("." + weights_path.name + ".tmp")
         shutil.copyfile(checkpoint_path, temporary)
         with temporary.open("rb") as stream:
             os.fsync(stream.fileno())
-        temporary.replace(best_weights)
-        write_json(best_tracker_path, {
+        temporary.replace(weights_path)
+        write_json(tracker_path, {
             "strategy": args.strategy,
             "epoch": epoch,
             "metric_name": metric_name,
@@ -664,9 +855,53 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             "checkpoint_sha256": checkpoint_digest,
             "experiment_sha256": experiment_digest,
             "dataset_receipt_sha256": spec["sha256"],
-            "bucket_metrics": bucket_metrics,
+            **extra,
             "updated_at": dt.datetime.now().astimezone().isoformat(),
         })
+        return True
+
+    def maybe_update_best_main(epoch, bucket_metrics, cohort_metrics, checkpoint_path, checkpoint_digest):
+        if not leader or not checkpoint_path.is_file():
+            return
+        arch = (cohort_metrics or {}).get("archive") or {}
+        arch_exact = arch.get("exact_1283") or {}
+        arch_buckets = arch_exact.get("buckets") or {}
+        arch_sp = arch.get("species_431") or {}
+
+        if options["select_on_archive"] and arch_buckets:
+            primary = arch_buckets.get("main_ge10") or {}
+            metric_name = "archive.main_ge10.mAP50-95"
+            score = primary.get("mAP50-95")
+            if score is None:
+                metric_name = "archive.all.mAP50-95"
+                score = arch_exact.get("mAP50-95")
+        else:
+            primary = (bucket_metrics or {}).get("main_ge10") or {}
+            metric_name = "main_ge10.mAP50-95"
+            score = primary.get("mAP50-95")
+            if score is None:
+                metric_name = "all.mAP50-95"
+                score = ((bucket_metrics or {}).get("all") or {}).get("mAP50-95")
+
+        if score is not None and math.isfinite(score):
+            extra = {"bucket_metrics": arch_buckets or bucket_metrics, "archive_species": arch_sp}
+            updated = _save_best_ckpt(
+                best_tracker_path, run / "weights" / "best_main_ge10.pt",
+                epoch, metric_name, score, checkpoint_path, checkpoint_digest, extra,
+            )
+            if updated and options["select_on_archive"] and arch_buckets:
+                _save_best_ckpt(
+                    best_archive_path, run / "weights" / "best_archive.pt",
+                    epoch, metric_name, score, checkpoint_path, checkpoint_digest, extra,
+                )
+
+        sp_score = arch_sp.get("mAP50-95")
+        if sp_score is not None and math.isfinite(sp_score):
+            _save_best_ckpt(
+                best_archive_sp_path, run / "weights" / "best_archive_species.pt",
+                epoch, "archive.species_431.mAP50-95", sp_score, checkpoint_path, checkpoint_digest,
+                {"archive_species": arch_sp, "archive_exact": {k: v for k, v in arch_exact.items() if k != "buckets"}},
+            )
 
     def write_test_report(trainer, epoch, metrics, checkpoint_digest, checkpoint_path=None):
         if not leader:
@@ -676,10 +911,15 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         scores = {key: float(metrics[key]) for key in DETECTION_METRICS}
         if not all(map(math.isfinite, scores.values())):
             raise ValueError(f"Non-finite held-out test metrics at epoch {epoch}")
-        bucket_metrics = extract_validator_bucket_metrics(getattr(trainer, "validator", None), train_class_counts)
+        validator = getattr(trainer, "validator", None)
+        bucket_metrics = extract_validator_bucket_metrics(validator, train_class_counts)
+        cohort_metrics = getattr(validator, "cohort_metrics", None) if validator is not None else None
         eval_model = getattr(getattr(trainer, "ema", None), "ema", None) or getattr(trainer, "model", None)
         bias_health = (
-            compute_head_bias_health(eval_model, train_class_counts, added_class_ids=added_class_ids)
+            compute_head_bias_health(
+                eval_model, train_class_counts, added_class_ids=added_class_ids,
+                species_class_counts=sp_train_counts,
+            )
             if eval_model is not None and train_class_counts else None
         )
         reports = run / "epoch-test-metrics"
@@ -688,12 +928,26 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                   "experiment_sha256": experiment_digest, "dataset_receipt_sha256": spec["sha256"],
                   "checkpoint_sha256": checkpoint_digest, "world_size": gpus,
                   "batch_per_gpu": trainer.test_loader.batch_size, "metrics": scores,
-                  "bucket_metrics": bucket_metrics, "head_bias_health": bias_health,
+                  "bucket_metrics": bucket_metrics, "cohort_metrics": cohort_metrics,
+                  "head_bias_health": bias_health,
                   "at": dt.datetime.now().astimezone().isoformat()}
         write_json(reports / f"epoch-{epoch:06d}.json", result)
         if checkpoint_path is not None:
-            maybe_update_best_main(epoch, bucket_metrics, checkpoint_path, checkpoint_digest)
+            maybe_update_best_main(epoch, bucket_metrics, cohort_metrics, checkpoint_path, checkpoint_digest)
         print("Pbiomon test metrics " + json.dumps(result, ensure_ascii=False), flush=True)
+        if cohort_metrics and cohort_metrics.get("archive"):
+            arch = cohort_metrics["archive"]
+            ae = arch.get("exact_1283") or {}
+            asp = arch.get("species_431") or {}
+            aat = arch.get("attributes_at_025") or {}
+            fmt = lambda v: f"{v:.4f}" if isinstance(v, (int, float)) else "n/a"
+            print(
+                f"Pbiomon epoch {epoch:02d} ARCHIVE ({arch.get('images', 0)} imgs): "
+                f"Exact1283 mAP50={fmt(ae.get('mAP50'))} mAP95={fmt(ae.get('mAP50-95'))} wAP50={fmt(ae.get('wAP50'))} | "
+                f"Species431 sp_mAP50={fmt(asp.get('mAP50'))} sp_mAP95={fmt(asp.get('mAP50-95'))} sp_wAP50={fmt(asp.get('wAP50'))} | "
+                f"GenderAcc={fmt(aat.get('gender_acc'))} AgeAcc={fmt(aat.get('age_acc'))}",
+                flush=True,
+            )
         if bucket_metrics:
             m10 = bucket_metrics.get("main_ge10") or {}
             fq = bucket_metrics.get("frequent") or {}
@@ -775,6 +1029,8 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
             trainer.loss_items = original_loss_items
         write_test_report(trainer, completed, metrics, previous["checkpoint_sha256"], checkpoint_path=checkpoint)
 
+    if options["protected_adamw"] and not options["free_bias"]:
+        model.add_callback("on_train_batch_end", lambda trainer: pbiomon_attr_head.clamp_species_cls_bias(trainer.model))
     model.add_callback("on_train_start", check_loaded)
     model.add_callback("on_train_start", mark_resume)
     model.add_callback("on_model_save", save_continuation)
@@ -824,6 +1080,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 if epoch_step % (TRAIN_REPORT_INTERVAL * 4) == 0 and train_class_counts:
                     health = compute_head_bias_health(
                         getattr(trainer, "model", None), train_class_counts, added_class_ids=added_class_ids,
+                        species_class_counts=sp_train_counts,
                     )
                     if health:
                         bias_snap = {
@@ -874,6 +1131,9 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         "warmup_epochs": options["warmup_epochs"], "warmup_bias_lr": options["warmup_bias_lr"],
         "cos_lr": options["cos_lr"], "close_mosaic": options["close_mosaic"],
         "mosaic": options["mosaic"], "mixup": options["mixup"], "erasing": options["erasing"],
+        "copy_paste": options["copy_paste"], "degrees": options["degrees"],
+        "translate": options["translate"], "scale": options["scale"], "fliplr": options["fliplr"],
+        "hsv_h": options["hsv_h"], "hsv_s": options["hsv_s"], "hsv_v": options["hsv_v"],
         "nbs": options["nbs"],
         "seed": options["seed"], "patience": 0, "val": "val" in counts, "plots": False,
         "cache": False, "compile": False, "pretrained": True,
