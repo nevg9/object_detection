@@ -70,6 +70,15 @@ def strategy_training_options(training, strategy):
     close_mosaic = int(merged.get("close_mosaic", default_close_mosaic(epochs)))
     if not 0 <= close_mosaic <= epochs:
         raise ValueError("training.close_mosaic must be between 0 and epochs")
+    use_film = bool(merged.get("use_film", False))
+    film_v4 = bool(merged.get("film_v4", False)) and use_film
+    free_bias = bool(merged.get("free_bias", False))
+    legacy_eval_interval = int(merged.get("legacy_eval_interval", 1))
+    if legacy_eval_interval < 1:
+        raise ValueError("training.legacy_eval_interval must be >= 1")
+    sp_temp = float(merged.get("sp_temp", 0.5))
+    if not (math.isfinite(sp_temp) and sp_temp > 0):
+        raise ValueError("training.sp_temp must be finite and positive")
     merged.update({
         "optimizer": optimizer,
         "epochs": epochs,
@@ -93,15 +102,67 @@ def strategy_training_options(training, strategy):
         "hsv_s": float(merged.get("hsv_s", 0.7)),
         "hsv_v": float(merged.get("hsv_v", 0.4)),
         "attr_head": bool(merged.get("attr_head", False)),
-        "use_film": bool(merged.get("use_film", False)),
+        "use_film": use_film,
+        "film_v4": film_v4,
         "c_attr": int(merged.get("c_attr", 128)),
         "sp_emb_dim": int(merged.get("sp_emb_dim", 64)),
-        "free_bias": bool(merged.get("free_bias", False)),
-        "protected_adamw": bool(merged.get("protected_adamw", optimizer == "AdamW" and not bool(merged.get("free_bias", False)))),
+        "sp_temp": sp_temp,
+        "cls_gender": float(merged.get("cls_gender", 0.30 if film_v4 else 0.15)),
+        "cls_age": float(merged.get("cls_age", 0.30 if film_v4 else 0.15)),
+        "attr_known_weight": float(
+            merged.get("attr_known_weight", 0.35 if film_v4 else (0.40 if use_film else 0.30))
+        ),
+        "age_balance_power": float(merged.get("age_balance_power", 0.25 if film_v4 else 0.0)),
+        "free_bias": free_bias,
+        "protected_adamw": bool(merged.get("protected_adamw", optimizer == "AdamW" and not free_bias)),
         "cls_bias_eps": float(merged.get("cls_bias_eps", 1e-2)),
         "select_on_archive": bool(merged.get("select_on_archive", True)),
+        "deterministic": bool(merged.get("deterministic", True)),
+        "find_unused_parameters": bool(merged.get("find_unused_parameters", not film_v4)),
+        "nccl_async_error_handling": bool(merged.get("nccl_async_error_handling", film_v4)),
+        "legacy_eval_interval": legacy_eval_interval,
     })
     return merged
+
+
+def should_run_full_eval(epoch, total_epochs, legacy_eval_interval):
+    """Return True when this epoch should evaluate the full test set (Archive + Legacy)."""
+    interval = max(1, int(legacy_eval_interval))
+    return interval <= 1 or epoch >= total_epochs or (epoch % interval == 0)
+
+
+def build_archive_subset_dataset(full_ds):
+    """Build an in-memory Archive-only shallow copy of a val YOLODataset without touching .cache files."""
+    import copy as copy_mod
+    import numpy as np
+
+    im_files = getattr(full_ds, "im_files", None)
+    if not im_files:
+        return None
+    arch_indices = [i for i, f in enumerate(im_files) if not Path(f).name.startswith("legacy_")]
+    if not arch_indices or len(arch_indices) == len(im_files):
+        return None
+
+    sub = copy_mod.copy(full_ds)
+    n_arch = len(arch_indices)
+    sub.im_files = [full_ds.im_files[i] for i in arch_indices]
+    if getattr(full_ds, "labels", None) is not None:
+        sub.labels = [full_ds.labels[i] for i in arch_indices]
+    if getattr(full_ds, "npy_files", None) is not None and len(full_ds.npy_files) == len(im_files):
+        sub.npy_files = [full_ds.npy_files[i] for i in arch_indices]
+    sub.ni = n_arch
+    sub.ims = [None] * n_arch
+    sub.im_hw0 = [None] * n_arch
+    sub.im_hw = [None] * n_arch
+    sub.buffer = []
+    if getattr(full_ds, "rect", False) and getattr(full_ds, "batch", None) is not None and getattr(full_ds, "batch_shapes", None) is not None:
+        old_per_img_shapes = full_ds.batch_shapes[full_ds.batch]
+        sub_shapes = old_per_img_shapes[arch_indices]
+        new_bi = np.floor(np.arange(n_arch) / max(1, int(full_ds.batch_size))).astype(int)
+        nb = int(new_bi[-1]) + 1
+        sub.batch_shapes = np.stack([sub_shapes[new_bi == b].max(axis=0) for b in range(nb)], axis=0)
+        sub.batch = new_bi
+    return sub
 
 
 def verify_derived_train_manifest(spec, dataset_receipt_sha256):
@@ -648,6 +709,7 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
     class PbiomonDetectionTrainer(DetectionTrainer):
         def __init__(self, *t_args, **t_kwargs):
             super().__init__(*t_args, **t_kwargs)
+            self._archive_test_loader = None
             if external:
                 self.world_size = gpus
 
@@ -656,18 +718,58 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 batch_size = min(batch_size, TEST_BATCH_PER_GPU)
             return super().get_dataloader(dataset_path, batch_size, rank, mode)
 
+        def get_archive_test_loader(self):
+            if self._archive_test_loader is not None:
+                return self._archive_test_loader
+            from ultralytics.data.build import build_dataloader
+
+            arch_ds = build_archive_subset_dataset(self.test_loader.dataset)
+            if arch_ds is None:
+                return None
+            val_rank = rank if external else ULTRA_RANK
+            val_workers = min(2, max(1, options["workers"]))
+            self._archive_test_loader = build_dataloader(
+                arch_ds,
+                batch=self.test_loader.batch_size,
+                workers=val_workers,
+                shuffle=False,
+                rank=val_rank,
+                device=self.device,
+            )
+            return self._archive_test_loader
+
         def _setup_ddp(self):
             if external:
                 # LOCAL_RANK addresses the local CUDA mask, RANK the global NCCL group.
                 torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
                 self.device = torch.device("cuda", torch.cuda.current_device())
-                os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"
+                if options["nccl_async_error_handling"]:
+                    os.environ.pop("TORCH_NCCL_BLOCKING_WAIT", None)
+                    os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+                else:
+                    os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"
                 torch.distributed.init_process_group(
                     backend="nccl", timeout=dt.timedelta(minutes=20),
                     rank=rank, world_size=gpus,
                 )
             else:
                 super()._setup_ddp()
+
+        def _setup_train(self):
+            if not options["find_unused_parameters"] and self.world_size > 1:
+                orig_ddp = torch.nn.parallel.DistributedDataParallel
+
+                def _fast_ddp(*d_args, **d_kwargs):
+                    d_kwargs["find_unused_parameters"] = False
+                    return orig_ddp(*d_args, **d_kwargs)
+
+                torch.nn.parallel.DistributedDataParallel = _fast_ddp
+                try:
+                    super()._setup_train()
+                finally:
+                    torch.nn.parallel.DistributedDataParallel = orig_ddp
+            else:
+                super()._setup_train()
 
         def final_eval(self):
             if external:
@@ -684,15 +786,25 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                     target, registry, train_class_counts, counts["train"], seed=options["seed"],
                     use_film=options["use_film"], c_attr=options["c_attr"],
                     sp_emb_dim=options["sp_emb_dim"], free_bias=options["free_bias"],
+                    film_v4=options["film_v4"], sp_temp=options["sp_temp"],
+                    age_balance_power=options["age_balance_power"],
+                    cls_gender=options["cls_gender"], cls_age=options["cls_age"],
+                    attr_known_weight=options["attr_known_weight"],
                 )
                 if leader and not info.get("already_upgraded"):
                     write_json(run / "attr-head.json", {
                         "nc": info["nc"],
                         "nc_sp": info["nc_sp"],
                         "use_film": info.get("use_film"),
+                        "film_v4": info.get("film_v4"),
                         "c_attr": info.get("c_attr"),
                         "sp_emb_dim": info.get("sp_emb_dim"),
+                        "sp_temp": info.get("sp_temp"),
                         "free_bias": info.get("free_bias"),
+                        "attr_gender_gain": info.get("attr_gender_gain"),
+                        "attr_age_gain": info.get("attr_age_gain"),
+                        "attr_known_weight": info.get("attr_known_weight"),
+                        "age_dir_weights": info.get("age_dir_weights"),
                         "channels": info["channels"],
                         "species_with_gender": info["species_with_gender"],
                         "species_with_age": info["species_with_age"],
@@ -903,7 +1015,8 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 {"archive_species": arch_sp, "archive_exact": {k: v for k, v in arch_exact.items() if k != "buckets"}},
             )
 
-    def write_test_report(trainer, epoch, metrics, checkpoint_digest, checkpoint_path=None):
+    def write_test_report(trainer, epoch, metrics, checkpoint_digest, checkpoint_path=None,
+                          *, eval_images=None, eval_scope="full"):
         if not leader:
             return
         if metrics is None:
@@ -924,7 +1037,9 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         )
         reports = run / "epoch-test-metrics"
         reports.mkdir(exist_ok=True)
-        result = {"strategy": args.strategy, "epoch": epoch, "split": "test", "images": counts["test"],
+        result = {"strategy": args.strategy, "epoch": epoch, "split": "test",
+                  "eval_scope": eval_scope,
+                  "images": int(eval_images) if eval_images is not None else counts["test"],
                   "experiment_sha256": experiment_digest, "dataset_receipt_sha256": spec["sha256"],
                   "checkpoint_sha256": checkpoint_digest, "world_size": gpus,
                   "batch_per_gpu": trainer.test_loader.batch_size, "metrics": scores,
@@ -973,20 +1088,33 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                 flush=True,
             )
 
-    def evaluate_for_report(trainer):
+    def evaluate_for_report(trainer, *, full_eval=True):
         # Keep intermediate test results out of checkpoint selection and early stopping.
         best_fitness = trainer.best_fitness
+        orig_loader = getattr(trainer.validator, "dataloader", None)
+        active_loader = orig_loader
+        scope = "full"
+        if not full_eval and hasattr(trainer, "get_archive_test_loader"):
+            arch_loader = trainer.get_archive_test_loader()
+            if arch_loader is not None:
+                active_loader = arch_loader
+                trainer.validator.dataloader = arch_loader
+                scope = "archive_only"
         try:
             trainer._clear_memory(0.5)
             metrics, _ = trainer.validate()
-            return metrics
+            n_imgs = len(active_loader.dataset) if active_loader is not None else counts["test"]
+            return metrics, n_imgs, scope
         finally:
+            if orig_loader is not None:
+                trainer.validator.dataloader = orig_loader
             trainer.best_fitness = best_fitness
 
     def report_completed_epoch(trainer):
         epoch = trainer.epoch + 1
         if epoch < options["epochs"]:
-            metrics = evaluate_for_report(trainer)
+            full_eval = should_run_full_eval(epoch, options["epochs"], options["legacy_eval_interval"])
+            metrics, eval_images, eval_scope = evaluate_for_report(trainer, full_eval=full_eval)
             if leader:
                 ckpt_dir = run / "continuations" / f"epoch-{epoch:06d}"
                 receipt = ckpt_dir / "receipt.json"
@@ -994,9 +1122,13 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                     trainer, epoch, metrics,
                     json.loads(receipt.read_bytes())["checkpoint_sha256"],
                     checkpoint_path=ckpt_dir / "last.pt",
+                    eval_images=eval_images, eval_scope=eval_scope,
                 )
         elif leader:
-            write_test_report(trainer, epoch, trainer.metrics, checksum(trainer.last), checkpoint_path=trainer.last)
+            write_test_report(
+                trainer, epoch, trainer.metrics, checksum(trainer.last),
+                checkpoint_path=trainer.last, eval_images=counts["test"], eval_scope="full",
+            )
 
     def report_resumed_checkpoint(trainer):
         if not args.resume:
@@ -1022,12 +1154,16 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         trainer.loss_items = loss_items
         trainer.loss = sum(loss_items.values())
         try:
-            metrics = evaluate_for_report(trainer)
+            full_eval = should_run_full_eval(completed, options["epochs"], options["legacy_eval_interval"])
+            metrics, eval_images, eval_scope = evaluate_for_report(trainer, full_eval=full_eval)
         finally:
             trainer.epoch = original_epoch if original_epoch is not None else completed - 1
             trainer.loss = original_loss
             trainer.loss_items = original_loss_items
-        write_test_report(trainer, completed, metrics, previous["checkpoint_sha256"], checkpoint_path=checkpoint)
+        write_test_report(
+            trainer, completed, metrics, previous["checkpoint_sha256"],
+            checkpoint_path=checkpoint, eval_images=eval_images, eval_scope=eval_scope,
+        )
 
     if options["protected_adamw"] and not options["free_bias"]:
         model.add_callback("on_train_batch_end", lambda trainer: pbiomon_attr_head.clamp_species_cls_bias(trainer.model))
@@ -1135,7 +1271,8 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
         "translate": options["translate"], "scale": options["scale"], "fliplr": options["fliplr"],
         "hsv_h": options["hsv_h"], "hsv_s": options["hsv_s"], "hsv_v": options["hsv_v"],
         "nbs": options["nbs"],
-        "seed": options["seed"], "patience": 0, "val": "val" in counts, "plots": False,
+        "seed": options["seed"], "deterministic": options["deterministic"],
+        "patience": 0, "val": "val" in counts, "plots": False,
         "cache": False, "compile": False, "pretrained": True,
         "project": str(run.parent), "name": run.name, "exist_ok": True,
     }

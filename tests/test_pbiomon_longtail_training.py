@@ -12,11 +12,13 @@ from pbiomon_build_rfs_split import build_rfs_split, compute_class_repeat_factor
 from pbiomon_rare_copypaste import DAY_COLOR, NIGHT_IR, classify_modality, generate_rare_copypaste
 from pbiomon_serial_train import SerialTraining
 from pbiomon_train import (
+    build_archive_subset_dataset,
     checksum,
     compute_bucket_metrics,
     compute_head_bias_health,
     default_close_mosaic,
     preserve_legacy_head,
+    should_run_full_eval,
     strategy_training_options,
     verify_derived_train_manifest,
     write_json,
@@ -217,6 +219,74 @@ class TestTrainingPolicyAndMetrics(unittest.TestCase):
         self.assertAlmostEqual(resolved["mixup"], 0.05)
         self.assertAlmostEqual(resolved["degrees"], 5.0)
         self.assertTrue(resolved["select_on_archive"])
+        self.assertFalse(resolved["film_v4"])
+        self.assertTrue(resolved["deterministic"])
+        self.assertTrue(resolved["find_unused_parameters"])
+        self.assertEqual(resolved["legacy_eval_interval"], 1)
+
+    def test_v4_options_and_tiered_eval_helpers(self):
+        cfg = {
+            "optimizer": "AdamW",
+            "epochs": 80,
+            "lr0": 0.001,
+            "warmup_bias_lr": 0.0,
+            "attr_head": True,
+            "use_film": True,
+            "film_v4": True,
+            "c_attr": 128,
+            "sp_emb_dim": 64,
+            "free_bias": True,
+            "erasing": 0.0,
+            "mixup": 0.05,
+            "hsv_s": 0.5,
+            "close_mosaic": 12,
+            "deterministic": False,
+            "legacy_eval_interval": 5,
+        }
+        resolved = strategy_training_options(cfg, "B")
+        self.assertTrue(resolved["film_v4"])
+        self.assertEqual(resolved["c_attr"], 128)
+        self.assertAlmostEqual(resolved["cls_gender"], 0.30)
+        self.assertAlmostEqual(resolved["cls_age"], 0.30)
+        self.assertAlmostEqual(resolved["attr_known_weight"], 0.35)
+        self.assertAlmostEqual(resolved["age_balance_power"], 0.25)
+        self.assertAlmostEqual(resolved["erasing"], 0.0)
+        self.assertAlmostEqual(resolved["hsv_s"], 0.5)
+        self.assertFalse(resolved["deterministic"])
+        self.assertFalse(resolved["find_unused_parameters"])
+        self.assertTrue(resolved["nccl_async_error_handling"])
+        self.assertEqual(resolved["legacy_eval_interval"], 5)
+
+        self.assertFalse(should_run_full_eval(1, 80, 5))
+        self.assertFalse(should_run_full_eval(4, 80, 5))
+        self.assertTrue(should_run_full_eval(5, 80, 5))
+        self.assertTrue(should_run_full_eval(80, 80, 5))
+        self.assertTrue(should_run_full_eval(1, 80, 1))
+
+        if HAS_CV2:
+            import numpy as np
+            from types import SimpleNamespace
+
+            full_ds = SimpleNamespace(
+                im_files=["/tmp/arch_1.jpg", "/tmp/legacy_1.jpg", "/tmp/arch_2.jpg", "/tmp/legacy_2.jpg", "/tmp/arch_3.jpg"],
+                labels=[{"id": i} for i in range(5)],
+                npy_files=[None] * 5,
+                ni=5,
+                ims=[None] * 5,
+                im_hw0=[None] * 5,
+                im_hw=[None] * 5,
+                buffer=[],
+                rect=True,
+                batch_size=2,
+                batch=np.array([0, 0, 1, 1, 2]),
+                batch_shapes=np.array([[384, 640], [480, 640], [640, 640]]),
+            )
+            sub = build_archive_subset_dataset(full_ds)
+            self.assertIsNotNone(sub)
+            self.assertEqual(sub.ni, 3)
+            self.assertEqual([Path(p).name for p in sub.im_files], ["arch_1.jpg", "arch_2.jpg", "arch_3.jpg"])
+            self.assertEqual(sub.batch.tolist(), [0, 0, 1])
+            self.assertEqual(sub.batch_shapes.tolist(), [[480, 640], [640, 640]])
 
     def test_bucket_metrics_computation(self):
         # 4 classes spanning tail<10 (id=1), rare_10_19 (id=2), common (id=3), frequent (id=4)
@@ -605,16 +675,22 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
         with self.assertRaises(ValueError):
             ah.build_attribute_schema(bad_reg)
 
-        for use_film, free_bias, c_attr in [(False, False, 128), (True, True, 96)]:
+        for use_film, film_v4, free_bias, c_attr in [
+            (False, False, False, 128),
+            (True, False, True, 96),
+            (True, True, True, 128),
+        ]:
             model = DetectionModel(cfg="yolo11n.yaml", nc=6, verbose=False)
             info = ah.upgrade_model_to_attr_detect(
                 model, registry, {"0": 100, "1": 10, "2": 5, "3": 4, "4": 1, "5": 50},
                 total_train_images=170, seed=0,
-                use_film=use_film, c_attr=c_attr, sp_emb_dim=64, free_bias=free_bias,
+                use_film=use_film, film_v4=film_v4, c_attr=c_attr, sp_emb_dim=64, free_bias=free_bias,
+                age_balance_power=0.25 if film_v4 else 0.0,
             )
             self.assertEqual(info["nc"], 6)
             self.assertEqual(info["nc_sp"], 3)
             self.assertEqual(info["use_film"], use_film)
+            self.assertEqual(info["film_v4"], film_v4)
 
             head = model.model[-1]
             self.assertIsInstance(head, ah.AttrDetect)
@@ -622,6 +698,16 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
                 self.assertTrue(hasattr(head, "cv3_attr_stem"))
                 self.assertTrue(hasattr(head, "gender_film"))
                 self.assertTrue(hasattr(head, "age_film"))
+            if film_v4:
+                self.assertTrue(hasattr(head, "age_dw"))
+                self.assertTrue(hasattr(head, "gender_dw"))
+                self.assertTrue(hasattr(head, "scale_emb"))
+                self.assertEqual(tuple(head.age_out_weight.shape), (3, 4, c_attr))
+                self.assertEqual(tuple(head.gender_out_weight.shape), (3, 3, c_attr))
+                # Subadult has 1 image vs adult 69 images -> age weight > 1.0 and capped <= 2.5
+                self.assertAlmostEqual(info["age_dir_weights"][0], 1.0, places=4)
+                self.assertGreater(info["age_dir_weights"][1], 1.5)
+                self.assertLessEqual(info["age_dir_weights"][1], 2.5)
 
             # Eval forward: shape (B, 4+nc, N) and probabilities in [0, 1]
             model.eval()
@@ -635,13 +721,18 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
             self.assertGreaterEqual(float(probs.min()), 0.0)
             self.assertLessEqual(float(probs.max()), 1.0 + 1e-5)
 
-            # Train forward + AttrDetectionLoss backward
+            # Train forward + AttrDetectionLoss backward (verify ALL head params receive grads for DDP safety)
             from types import SimpleNamespace
             model.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5)
             model.train()
             criterion = model.init_criterion()
             self.assertIsInstance(criterion, ah.AttrDetectionLoss)
             preds = model(x)
+            if film_v4:
+                # Sparse training mode: no dense (B, 3/4, N) tensors allocated in forward_head
+                self.assertIn("h_age", preds)
+                self.assertIn("h_gender", preds)
+                self.assertNotIn("gender", preds)
             batch = {
                 "batch_idx": torch.tensor([0.0, 0.0, 1.0]),
                 "cls": torch.tensor([[2.0], [4.0], [5.0]]),
@@ -659,6 +750,30 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
                 self.assertIsNotNone(head.sp_emb_proj[0].weight.grad)
                 self.assertIsNotNone(head.gender_film.weight.grad)
                 self.assertIsNotNone(head.age_film.weight.grad)
+            if film_v4:
+                # Every single trainable parameter in AttrDetect must have a grad (find_unused_parameters=False safe)
+                missing = [
+                    n for n, p in head.named_parameters()
+                    if p.requires_grad and p.grad is None
+                ]
+                self.assertEqual(missing, [], f"V4 parameters missing grad (DDP unsafe): {missing}")
+
+                # Also test empty-target (all-background) batch DDP safety
+                model.zero_grad()
+                preds_bg = model(x)
+                empty_batch = {
+                    "batch_idx": torch.zeros((0,), dtype=torch.float32),
+                    "cls": torch.zeros((0, 1), dtype=torch.float32),
+                    "bboxes": torch.zeros((0, 4), dtype=torch.float32),
+                }
+                loss_bg, _ = criterion(preds_bg, empty_batch)
+                self.assertTrue(torch.isfinite(loss_bg.sum()))
+                loss_bg.sum().backward()
+                missing_bg = [
+                    n for n, p in head.named_parameters()
+                    if p.requires_grad and p.grad is None
+                ]
+                self.assertEqual(missing_bg, [], f"V4 empty-batch parameters missing grad: {missing_bg}")
 
             # Optimizer & bias clamp
             if not free_bias:
@@ -675,7 +790,7 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
                 y_pre = model(x)
                 y_pre = y_pre[0] if isinstance(y_pre, tuple) else y_pre
             with tempfile.TemporaryDirectory() as tmp:
-                ckpt = Path(tmp) / f"model_film_{use_film}.pt"
+                ckpt = Path(tmp) / f"model_film_{use_film}_v4_{film_v4}.pt"
                 torch.save({"model": model}, ckpt)
                 loaded = torch.load(ckpt, map_location="cpu", weights_only=False)["model"]
                 loaded.eval()
