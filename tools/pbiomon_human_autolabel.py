@@ -376,6 +376,42 @@ def write_yolo_labels(
     return {"written_A": written_a, "written_B": written_b}
 
 
+def merge_autolabel_rescue(
+    base_records: list[dict[str, Any]],
+    rescue_records: list[dict[str, Any]],
+    *,
+    rescue_tag: str = "megadetector_rescue",
+    allow_buckets: tuple[str, ...] = (BUCKET_A,),
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Promote base Bucket-C records that were cleanly rescued into `allow_buckets` by a second teacher."""
+    rescue_by_img = {r["image"]: r for r in rescue_records}
+    merged: list[dict[str, Any]] = []
+    rescued_total = 0
+    rescued_ir = 0
+    rescued_day = 0
+    for rec in base_records:
+        if rec.get("bucket") == BUCKET_C:
+            cand = rescue_by_img.get(rec["image"])
+            if cand is not None and cand.get("bucket") in allow_buckets and cand.get("person_boxes"):
+                promoted = dict(cand)
+                promoted["teacher"] = rescue_tag
+                merged.append(promoted)
+                rescued_total += 1
+                if promoted.get("is_ir"):
+                    rescued_ir += 1
+                else:
+                    rescued_day += 1
+                continue
+        base_copy = dict(rec)
+        base_copy.setdefault("teacher", "yolo11x")
+        merged.append(base_copy)
+    return merged, {
+        "rescued_total": rescued_total,
+        "rescued_day": rescued_day,
+        "rescued_ir": rescued_ir,
+    }
+
+
 def run_autolabel(args: argparse.Namespace) -> None:
     from ultralytics import YOLO
 
@@ -546,7 +582,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--image-dir", default="")
     p.add_argument("--image-list", default="")
     p.add_argument("--max-images", type=int, default=0)
-    p.add_argument("--person-teacher", required=True, help="Path to COCO pretrained YOLO weights (e.g. yolo11x.pt)")
+    p.add_argument("--person-teacher", default="", help="Path to COCO pretrained YOLO weights (e.g. yolo11x.pt)")
     p.add_argument("--person-class-index", type=int, default=0, help="COCO person class index (0)")
     p.add_argument("--person-imgsz", type=int, default=1280)
     p.add_argument("--animal-checker", default="", help="Optional wildlife detector (e.g. B_v4_best_archive.pt)")
@@ -563,8 +599,32 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--include-bucket-b", action="store_true", default=True)
     p.add_argument("--no-include-bucket-b", dest="include_bucket_b", action="store_false")
     p.add_argument("--montage-dir", default="")
+    p.add_argument("--merge-base", default="", help="Optional: merge mode base autolabel_records.jsonl.gz")
+    p.add_argument("--merge-rescue", default="", help="Optional: merge mode rescue autolabel_records.jsonl.gz")
+    p.add_argument("--merge-tag", default="megadetector_rescue")
     return p.parse_args()
 
 
+def run_merge_mode(args: argparse.Namespace) -> None:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base_recs = read_jsonl_gz(Path(args.merge_base))
+    rescue_recs = read_jsonl_gz(Path(args.merge_rescue))
+    merged, rescue_stats = merge_autolabel_rescue(base_recs, rescue_recs, rescue_tag=args.merge_tag)
+    write_jsonl_gz(out_dir / "autolabel_records.jsonl.gz", merged)
+    summary = summarize_records(merged)
+    summary["rescue_stats"] = rescue_stats
+    if args.write_labels_dir:
+        summary["labels_written"] = write_yolo_labels(
+            merged, Path(args.write_labels_dir), include_bucket_b=bool(args.include_bucket_b)
+        )
+    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+
+
 if __name__ == "__main__":
-    run_autolabel(parse_args())
+    _args = parse_args()
+    if _args.merge_base and _args.merge_rescue:
+        run_merge_mode(_args)
+    else:
+        run_autolabel(_args)

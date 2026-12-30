@@ -21,6 +21,7 @@ from pbiomon_human_autolabel import (
     BUCKET_C,
     BUCKET_D,
     classify_human_image_boxes,
+    merge_autolabel_rescue,
     summarize_records,
     write_yolo_labels,
     xyxy_to_yolo_line,
@@ -132,6 +133,23 @@ class TestHumanAutolabel(unittest.TestCase):
             self.assertTrue(b_lines[1].startswith("0 "))
             summary = summarize_records(recs)
             self.assertEqual(summary["accepted_AB_count"], 2)
+
+    def test_merge_autolabel_rescue_promotes_only_bucket_c(self):
+        base = [
+            {"image": "/tmp/a.jpg", "bucket": BUCKET_A, "is_ir": False, "person_boxes": [{"xyxy": [0, 0, 10, 10], "conf": 0.9}]},
+            {"image": "/tmp/c_ir.jpg", "bucket": BUCKET_C, "is_ir": True, "person_boxes": []},
+            {"image": "/tmp/c_still.jpg", "bucket": BUCKET_C, "is_ir": False, "person_boxes": []},
+        ]
+        rescue = [
+            {"image": "/tmp/c_ir.jpg", "bucket": BUCKET_A, "is_ir": True, "person_boxes": [{"xyxy": [10, 10, 90, 90], "conf": 0.72}]},
+            {"image": "/tmp/c_still.jpg", "bucket": BUCKET_C, "is_ir": False, "person_boxes": []},
+        ]
+        merged, stats = merge_autolabel_rescue(base, rescue, rescue_tag="mdv6_rescue")
+        self.assertEqual(stats, {"rescued_total": 1, "rescued_day": 0, "rescued_ir": 1})
+        self.assertEqual(merged[0]["teacher"], "yolo11x")
+        self.assertEqual(merged[1]["bucket"], BUCKET_A)
+        self.assertEqual(merged[1]["teacher"], "mdv6_rescue")
+        self.assertEqual(merged[2]["bucket"], BUCKET_C)
 
 
 class TestStage1DatasetBuilder(unittest.TestCase):
