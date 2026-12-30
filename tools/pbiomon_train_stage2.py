@@ -125,6 +125,32 @@ def load_hard_negatives(path: Path | None, bg_class_id: int) -> list[dict[str, A
     return out
 
 
+def load_person_crops(path: Path | None, person_class_id: int) -> list[dict[str, Any]]:
+    if path is None or not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for row in read_jsonl_gz(path):
+        img = row["image"]
+        w = max(float(row["w"]), 1.0)
+        h = max(float(row["h"]), 1.0)
+        for pb in row.get("person_boxes") or []:
+            x1, y1, x2, y2 = pb["xyxy"]
+            xc = 0.5 * (x1 + x2) / w
+            yc = 0.5 * (y1 + y2) / h
+            bw = max(x2 - x1, 2.0) / w
+            bh = max(y2 - y1, 2.0) / h
+            out.append({
+                "image": img,
+                "norm_xywh": [round(xc, 5), round(yc, 5), round(bw, 5), round(bh, 5)],
+                "sp_id": int(person_class_id),
+                "g_id": 0,
+                "a_id": 0,
+                "is_bg": False,
+                "is_person": True,
+            })
+    return out
+
+
 def sample_balanced_epoch_indices(
     pos_items: list[dict[str, Any]],
     neg_items: list[dict[str, Any]],
@@ -134,11 +160,17 @@ def sample_balanced_epoch_indices(
     sqrt_power: float,
     seed: int,
     epoch: int,
-) -> list[tuple[bool, int]]:
-    """Build deterministic SQRT species-balanced epoch sample list of (is_neg, item_index)."""
+    person_items: list[dict[str, Any]] | None = None,
+    person_ratio: float = 0.0,
+) -> list[tuple[int, int]]:
+    """Build deterministic SQRT species-balanced epoch sample list of (pool_id, item_index).
+
+    pool_id: 0 = animal GT, 1 = hard BG negative, 2 = person crop.
+    """
     rng = np.random.default_rng(int(seed) + int(epoch) * 1009)
     n_neg_target = int(round(samples_per_epoch * bg_ratio)) if neg_items else 0
-    n_pos_target = max(samples_per_epoch - n_neg_target, 1)
+    n_person_target = int(round(samples_per_epoch * person_ratio)) if (person_items and person_ratio > 0.0) else 0
+    n_pos_target = max(samples_per_epoch - n_neg_target - n_person_target, 1)
 
     by_sp: dict[int, list[int]] = defaultdict(list)
     for idx, it in enumerate(pos_items):
@@ -150,17 +182,21 @@ def sample_balanced_epoch_indices(
     sp_weights /= sp_weights.sum()
 
     chosen_sp = rng.choice(len(sp_ids), size=n_pos_target, replace=True, p=sp_weights)
-    epoch_list: list[tuple[bool, int]] = []
+    epoch_list: list[tuple[int, int]] = []
     for sp_slot in chosen_sp:
         pool = by_sp[sp_ids[int(sp_slot)]]
-        # Mildly boost scarce gender/age items within the species pool via uniform choice
         pick = pool[int(rng.integers(0, len(pool)))]
-        epoch_list.append((False, pick))
+        epoch_list.append((0, pick))
 
     if n_neg_target > 0 and neg_items:
         neg_picks = rng.integers(0, len(neg_items), size=n_neg_target)
         for ni in neg_picks:
-            epoch_list.append((True, int(ni)))
+            epoch_list.append((1, int(ni)))
+
+    if n_person_target > 0 and person_items:
+        per_picks = rng.integers(0, len(person_items), size=n_person_target)
+        for pi in per_picks:
+            epoch_list.append((2, int(pi)))
 
     rng.shuffle(epoch_list)
     return epoch_list
@@ -173,8 +209,9 @@ class Stage2CropTrainDataset(Dataset):
         self,
         pos_items: list[dict[str, Any]],
         neg_items: list[dict[str, Any]],
-        epoch_indices: list[tuple[bool, int]],
+        epoch_indices: list[tuple[int | bool, int]],
         *,
+        person_items: list[dict[str, Any]] | None = None,
         out_size: int = 224,
         context_margin: float = 0.12,
         jitter: float = 0.10,
@@ -184,6 +221,7 @@ class Stage2CropTrainDataset(Dataset):
     ):
         self.pos_items = pos_items
         self.neg_items = neg_items
+        self.person_items = person_items or []
         self.epoch_indices = epoch_indices
         self.out_size = int(out_size)
         self.context_margin = float(context_margin)
@@ -196,8 +234,13 @@ class Stage2CropTrainDataset(Dataset):
         return len(self.epoch_indices)
 
     def __getitem__(self, idx: int):
-        is_neg, item_idx = self.epoch_indices[idx]
-        item = self.neg_items[item_idx] if is_neg else self.pos_items[item_idx]
+        pool_id, item_idx = self.epoch_indices[idx]
+        if pool_id is True or pool_id == 1:
+            item = self.neg_items[item_idx]
+        elif pool_id == 2:
+            item = self.person_items[item_idx]
+        else:
+            item = self.pos_items[item_idx]
         rng = np.random.default_rng(self.seed + idx * 17 + item_idx)
 
         img_bgr = cv2.imread(item["image"])
@@ -314,6 +357,8 @@ def main():
     parser.add_argument("--backbone", choices=SUPPORTED_BACKBONES, default="dinov2-reg-base")
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--hard-negatives", type=Path, default=None)
+    parser.add_argument("--person-crops", type=Path, default=None)
+    parser.add_argument("--person-ratio", type=float, default=0.06)
     parser.add_argument("--archive-proposals", type=Path, default=None)
     parser.add_argument("--imgsz", type=int, default=224)
     parser.add_argument("--context-margin", type=float, default=0.12)
@@ -366,9 +411,12 @@ def main():
     if not leader:
         pos_items = build_or_load_train_box_index(args.frozen, box_cache, registry)
     neg_items = load_hard_negatives(args.hard_negatives, bg_class_id=schema["nc_sp"])
+    person_items = load_person_crops(args.person_crops, person_class_id=schema["nc_sp"] + 1)
+    num_extra_classes = 2 if person_items else 1
     if leader:
         print(
             f"[stage2] backbone={args.backbone} pos={len(pos_items)} hard_neg={len(neg_items)} "
+            f"person={len(person_items)} extra_cls={num_extra_classes} "
             f"world={world_size} batch_per_gpu={args.batch_per_gpu}",
             flush=True,
         )
@@ -381,6 +429,7 @@ def main():
             pretrained=True,
             cache_dir=args.cache_dir,
             dropout=args.dropout,
+            num_extra_classes=num_extra_classes,
         )
     if is_ddp:
         dist.barrier()
@@ -391,20 +440,37 @@ def main():
             pretrained=True,
             cache_dir=args.cache_dir,
             dropout=args.dropout,
+            num_extra_classes=num_extra_classes,
         )
     model.set_priors(sp_counts, age_weights)
+
+    def _load_state_with_extra_expand(target_model: Stage2CascadeClassifier, state: dict[str, torch.Tensor]) -> str:
+        cur = target_model.state_dict()
+        # Allow seamless 432-class (v1) -> 433-class (v2 + person) warm-start transfer
+        expanded = False
+        patched = dict(state)
+        for key in ("sp_weight", "sp_bias", "sp_log_prior"):
+            if key in patched and key in cur and patched[key].shape != cur[key].shape:
+                if patched[key].shape[0] < cur[key].shape[0] and patched[key].shape[1:] == cur[key].shape[1:]:
+                    buf = cur[key].clone()
+                    buf[: patched[key].shape[0]] = patched[key]
+                    patched[key] = buf
+                    expanded = True
+        target_model.load_state_dict(patched, strict=True)
+        return "expanded_432_to_433" if expanded else "exact"
+
     if args.resume_from is not None and args.resume_from.is_file():
         r_ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
-        model.load_state_dict(r_ckpt["model_state_dict"], strict=True)
+        mode_tag = _load_state_with_extra_expand(model, r_ckpt["model_state_dict"])
         if leader:
-            print(f"[stage2] Loaded warm-start weights from {args.resume_from} (ep={r_ckpt.get('epoch')})", flush=True)
+            print(f"[stage2] Loaded warm-start weights ({mode_tag}) from {args.resume_from} (ep={r_ckpt.get('epoch')})", flush=True)
     model.to(device)
 
     ema_model = copy.deepcopy(model).eval()
     if args.resume_from is not None and args.resume_from.is_file():
         r_ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
         if "ema_state_dict" in r_ckpt:
-            ema_model.load_state_dict(r_ckpt["ema_state_dict"], strict=True)
+            _load_state_with_extra_expand(ema_model, r_ckpt["ema_state_dict"])
     for p in ema_model.parameters():
         p.requires_grad_(False)
 
@@ -437,6 +503,8 @@ def main():
         "freeze_epochs": args.freeze_epochs,
         "samples_per_epoch": args.samples_per_epoch,
         "bg_ratio": args.bg_ratio,
+        "person_ratio": args.person_ratio if person_items else 0.0,
+        "num_extra_classes": num_extra_classes,
         "sqrt_power": args.sqrt_power,
         "logit_adj_tau": args.logit_adj_tau,
         "label_smoothing": args.label_smoothing,
@@ -481,6 +549,8 @@ def main():
             sqrt_power=args.sqrt_power,
             seed=args.seed,
             epoch=epoch,
+            person_items=person_items,
+            person_ratio=args.person_ratio if person_items else 0.0,
         )
         # Deterministic rank sharding
         shard_indices = full_indices[rank::world_size]
@@ -488,6 +558,7 @@ def main():
             pos_items,
             neg_items,
             shard_indices,
+            person_items=person_items,
             out_size=args.imgsz,
             context_margin=args.context_margin,
             jitter=0.10,

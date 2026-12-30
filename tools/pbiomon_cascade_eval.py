@@ -156,6 +156,7 @@ def extract_stage1_proposals(
     shard = all_images[rank::world_size]
 
     model = YOLO(str(weights_path), task="detect")
+    is_two_class_s1 = len(getattr(model, "names", {}) or {}) <= 3
     rows: list[dict[str, Any]] = []
     t0 = time.time()
 
@@ -182,16 +183,30 @@ def extract_stage1_proposals(
                 cls_arr = boxes_obj.cls.detach().cpu().numpy().astype(int)
                 for box, score, cid in zip(xyxy_arr, conf_arr, cls_arr):
                     cid = int(cid)
-                    if not (0 <= cid < len(cls_to_sp)):
-                        continue
-                    proposals.append({
-                        "xyxy": [round(float(v), 2) for v in box.tolist()],
-                        "conf": round(float(score), 5),
-                        "exact_cls": cid,
-                        "sp_id": int(cls_to_sp[cid]),
-                        "g_id": int(cls_to_g[cid]),
-                        "a_id": int(cls_to_a[cid]),
-                    })
+                    if is_two_class_s1:
+                        # 2-class Stage-1 (0: animal, 1: person): emit animal boxes as class-agnostic proposals
+                        if cid != 0:
+                            continue
+                        proposals.append({
+                            "xyxy": [round(float(v), 2) for v in box.tolist()],
+                            "conf": round(float(score), 5),
+                            "exact_cls": -1,
+                            "sp_id": -1,
+                            "g_id": 0,
+                            "a_id": 0,
+                            "s1_cls": cid,
+                        })
+                    else:
+                        if not (0 <= cid < len(cls_to_sp)):
+                            continue
+                        proposals.append({
+                            "xyxy": [round(float(v), 2) for v in box.tolist()],
+                            "conf": round(float(score), 5),
+                            "exact_cls": cid,
+                            "sp_id": int(cls_to_sp[cid]),
+                            "g_id": int(cls_to_g[cid]),
+                            "a_id": int(cls_to_a[cid]),
+                        })
 
             # Parse GT labels from frozen labels/ directory
             lbl_path = label_path_for_image(img_path)
@@ -666,6 +681,7 @@ def main():
                 embed_dim=int(cfg.get("embed_dim", 512)),
                 sp_emb_dim=int(cfg.get("sp_emb_dim", 64)),
                 dropout=0.0,
+                num_extra_classes=int(cfg.get("num_extra_classes", 1)),
             )
             sd = ckpt.get("ema_state_dict") or ckpt["model_state_dict"]
             model.load_state_dict(sd, strict=True)

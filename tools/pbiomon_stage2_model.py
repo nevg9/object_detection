@@ -118,12 +118,15 @@ class Stage2CascadeClassifier(nn.Module):
         dropout: float = 0.15,
         sp_temp: float = 0.5,
         cosine_scale_init: float = 16.0,
+        num_extra_classes: int = 1,
     ):
         super().__init__()
         self.backbone_name = backbone_name
         self.nc = int(schema["nc"])
         self.nc_sp = int(schema["nc_sp"])
+        self.num_extra_classes = max(1, int(num_extra_classes))
         self.bg_class_id = self.nc_sp  # 431 -> background / false-positive reject class
+        self.person_class_id = (self.nc_sp + 1) if self.num_extra_classes >= 2 else None  # 432 -> person
         self.embed_dim = int(embed_dim)
         self.sp_emb_dim = int(sp_emb_dim)
         self.sp_temp = float(sp_temp)
@@ -143,10 +146,10 @@ class Stage2CascadeClassifier(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Cosine Species + BG classifier (432-way)
-        self.sp_weight = nn.Parameter(torch.empty(self.nc_sp + 1, embed_dim))
+        # Cosine Species + Extra (BG / optional Person) classifier
+        self.sp_weight = nn.Parameter(torch.empty(self.nc_sp + self.num_extra_classes, embed_dim))
         nn.init.normal_(self.sp_weight, 0.0, 0.02)
-        self.sp_bias = nn.Parameter(torch.zeros(self.nc_sp + 1))
+        self.sp_bias = nn.Parameter(torch.zeros(self.nc_sp + self.num_extra_classes))
         self.logit_scale = nn.Parameter(torch.tensor(math.log(float(cosine_scale_init)), dtype=torch.float32))
 
         # Normalized species distribution -> conditioning embedding
@@ -195,14 +198,14 @@ class Stage2CascadeClassifier(nn.Module):
         self.register_buffer("sp_has_gender", torch.tensor(schema["sp_has_gender"], dtype=torch.bool))
         self.register_buffer("sp_has_age", torch.tensor(schema["sp_has_age"], dtype=torch.bool))
         self.register_buffer("age_dir_weights", torch.ones(3, dtype=torch.float32))
-        self.register_buffer("sp_log_prior", torch.zeros(self.nc_sp + 1, dtype=torch.float32))
+        self.register_buffer("sp_log_prior", torch.zeros(self.nc_sp + self.num_extra_classes, dtype=torch.float32))
 
     def set_priors(self, sp_counts: dict[str, int], age_dir_weights: list[float] | tuple[float, ...]) -> None:
         counts = torch.tensor([max(float(sp_counts.get(str(i), 0)), 1.0) for i in range(self.nc_sp)], dtype=torch.float32)
         probs = counts / counts.sum().clamp(min=1.0)
-        log_p = torch.zeros(self.nc_sp + 1, dtype=torch.float32)
+        log_p = torch.zeros(self.nc_sp + self.num_extra_classes, dtype=torch.float32)
         log_p[: self.nc_sp] = torch.log(probs.clamp(min=1e-7))
-        # Center species log-prior to zero mean so BG logit baseline is unaffected by logit adjustment
+        # Center species log-prior to zero mean so BG/Person logit baselines are unaffected by logit adjustment
         log_p[: self.nc_sp] -= log_p[: self.nc_sp].mean()
         self.sp_log_prior.copy_(log_p)
         self.age_dir_weights.copy_(torch.tensor(age_dir_weights, dtype=torch.float32))
@@ -256,12 +259,15 @@ class Stage2CascadeClassifier(nn.Module):
         p_sp_cond = F.softmax(sp_raw[:, : self.nc_sp], dim=-1)
         p_g = _decode_gender_probs(out["gender_logits"], dim=-1)
         p_a = _decode_age_probs(out["age_logits"], dim=-1)
-        return {
+        res = {
             "p_bg": p_bg,            # (B,)
             "p_species": p_sp_cond,  # (B, 431), sums to 1 over species
             "p_gender": p_g,         # (B, 3)
             "p_age": p_a,            # (B, 4)
         }
+        if self.person_class_id is not None:
+            res["p_person"] = p_all[:, self.person_class_id]
+        return res
 
     def compose_exact_1283(
         self,
