@@ -1,0 +1,112 @@
+# Pbiomon Cascade v2（「空 / 人 / 动物」两阶段级联）监控与后续优化记录
+
+> 本文档持续记录 `image1` 上 Cascade v2 训练监控快照、关键里程碑、已踩坑修复，以及后续迭代（v2.1+）可落地的优化清单。
+
+---
+
+## 一、当前在跑实验与基线总览
+
+### 1.1 `image1`（8×T4）Cascade v2 主线
+- **工作目录**：`/mnt/data2/pbiomon-cascade-v2/`
+- **后台守护进程**：`run_cascade_v2_master.sh`（自动顺序执行：Stage-1 40ep → 三域评测 → 空图优先 `bg` 挖掘 → Stage-2 方案 A 18ep → 端到端 Archive 20,245 网格验收）
+- **Stage-1 训练数据（零泄露，831,276 独立原图 / 884,624 条/轮）**：
+  - `0: animal`：671,168 张（792,479 动物框，占每轮 **75.87%**）
+  - `empty` 负样本：133,430 张（`frozen` 33,430 + `image3/no_target` 分层抽样 100,000，占每轮 **15.08%**）
+  - `1: person`：26,678 张（`yolo11x @ 1280px` 检出 19,071 + `MegaDetector v1000 Redwood >= 0.65` 补捞 7,603，含 1,651 张夜间红外，每轮重复 $3\times$ = 80,026 条，占每轮 **9.05%**）
+- **Stage-1 模型与增强**：
+  - 纯净版 `YOLO11l`（`nc=2`，`imgsz=800`，`batch=64`，`nbs=128`，`AdamW lr0=1e-3 → lrf=0.01`，`box=7.5 / dfl=1.5 / cls=0.7`，`40 epochs`）
+  - 继承 COCO 原生 `person` 分类头权重（`Transferred 1015/1015`）
+  - 启用 `CameraTrapDegrade`（6 项红外退化）+ `CameraTrapWatermarkMask`（上下 8% 水印带防跨批次作弊，`p=0.35`）+ `close_mosaic=8` 收尾退火
+- **Stage-2 模型（方案 A，待 Stage-1 结束后自动拉起）**：
+  - 直接从官方预训练 `facebook/dinov2-with-registers-base`（86.6M）从头微调（**不使用 v1 热启动**）
+  - 类别空间 **433 类**（`431 物种 + 1 bg + 1 person`）+ 有界 FiLM `Age → Gender` 解耦头
+  - 样本池约 **89.7 万框**（792,483 动物 GT + 最多 80,000 空图优先 `bg` 难负样本 + ~26,000+ 保护区 `person` 框）
+  - 训练配置：`18 epochs`（2 冻结 + 16 全解冻），`samples_per_epoch=200,000`，`bg_ratio=0.10`，`person_ratio=0.06`
+
+### 1.2 参考基线指标（Archive 20,245 无泄露测试集）
+| 方案 | Exact mAP50 | Exact mAP50-95 | wAP50 | Species mAP50 | GenderAcc | AgeAcc |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 单阶段 B-v4 峰值（Ep46 / Ep48） | 0.4520 / 0.4542 | 0.2899 | 0.6981 | 0.6279 / 0.6339 | 80.24% | 95.77% |
+| Cascade v1（B-v4 Ep46 + DINOv2-reg-base 432类, Gate<0.85） | 0.4299 | 0.2770 | 0.6774 | **0.6947** | **91.69%** | **95.89%** |
+
+---
+
+## 二、已解决的关键工程坑（防复发记录）
+
+1. **无后缀保护区原图问题**：`image3:/mnt/data2/all_species_240916/{human_action,no_target}` 存在少量无扩展名 JPEG（如 32 位哈希文件名），Ultralytics 会静默忽略；同步落盘时已统一补 `.jpg`。
+2. **B-v4 对人类配饰误判动物**：目检 `Bucket B` 与 `Bucket D` 发现 B-v4 会把雨靴、草帽、背包误判为动物，因此 Stage-1 严格只采用高纯度 `Bucket A`（`--no-include-bucket-b`）。
+3. **MegaDetector v1000 Redwood 补捞与严格门限**：从国内 `hf-mirror.com` 拉取官方 `md_v1000.0.0-redwood.pt` 隔离运行，补捞门槛经目检定为 `conf >= 0.65`（避开 `0.50~0.65` 的极窄边缘条与手部局框），将 `human_action/train` 可用率从 60.22% 提至 **84.23%**，夜间红外从 42.54% 提至 **75.77%**。
+4. **88.4 万混合路径 `.cache` 扫描触发 NCCL 超时**：Ultralytics 默认全量 JPEG 解码扫描 88.4 万图耗时 ~2.8 小时，会导致多卡 NCCL barrier 30 分钟超时；已实现 `pbiomon_cascade_v2_dataset.py --prebuild-cache-only` 复用 `frozen` 缓存 + 32 线程仅读 JPEG 头，耗时压至 **4 分 32 秒**，并放宽 NCCL 超时至 60 分钟。
+5. **动物图 `bg` 挖掘防漏标污染**：`mine-stage2-crops` 已升级为**优先从 100% 纯空拍图（`no_target`）挖误检框**，动物图里额外施加 `conf <= 0.65` 上限，避免把标注员漏标的角落真动物误教成 `bg`。
+
+---
+
+## 三、后续可优化点清单（按优先级排序）
+
+### P0 — 本轮出三域成绩单后优先决策
+
+- [ ] **P0-1：三域联合端到端评测脚本补全（把「空 / 人 / 动物」纳入统一闭环报告）**
+  - **现状**：`pbiomon_train_stage1_v2.py eval-3domain` 只评 Stage-1，而 `pbiomon_cascade_eval.py` 目前只评 Archive 20,245 动物集。
+  - **优化方案**：新增端到端三域评测入口，同时量化 **Stage-2 介入前后** 的三项业务指标变化：
+    1. 空图准确率 `EmptyAcc`（Stage-1 初筛后 vs Stage-2 `bg` 拒识二次判空后）；
+    2. 人类检出 `person AP50 / Recall`（含 Stage-2 把误判成 `animal` 的灰区框纠偏回 `person` 的净增益）；
+    3. 动物 `sp_mAP50 / Exact mAP50 / GenderAcc / AgeAcc`，并自动网格搜索最优线上路由阈值 `(conf_s1, person_direct_conf, theta_bg, theta_person, alpha)`。
+
+- [ ] **P0-2：夜间红外人类召回补强（引入 LLVIP 夜间红外真值框）**
+  - **现状**：当前 26,674 张保护区人图中，夜间红外仅 **1,651 张（占 6.2%）**，且均来自伪标签，缺乏极端暗光/背影/强遮挡人工 GT 框。
+  - **触发条件**：若本轮 `val_human` 按昼/夜拆分评测后，夜间红外 `person Recall` 显著低于白天（如差距 $> 8\text{pt}$）。
+  - **优化方案**：混入 5,000~8,000 张带真实人工框的 **LLVIP 夜间红外行人数据集**（+ 少量 COCO 远景/半遮挡人）做一轮精调。
+
+- [ ] **P0-3：人工快速核框 500 张 `human_action/test` 黄金测试子集**
+  - **现状**：`val_human_labeled`（6,696 张）目前由 `yolo11x + MegaDetector Redwood` 自动预标，测 `person AP50` 时存在“教师偏好”。
+  - **优化方案**：从 `human_action/test` 分层抽 500 张（白天 300 + 夜间红外 200），人工快速复核修正边界框与漏框，建立绝对客观的本地 `person` 验收基准。
+
+- [ ] **P0-4：Stage-1 轮次与早停节奏优化**
+  - **现状**：8×T4 跑 88.4 万条 @ 800px 约 1.65 小时/轮，满 40 轮约 62 小时。
+  - **优化方案**：跟踪 Ep1~Ep20 验证曲线，若 2 类检测在 Ep15~Ep25 已完全进入平台期，可直接提前截断转入 Stage-2，并将后续 Stage-1 常规迭代设为 `25 epochs`（省一半算力）。
+
+---
+
+### P1 — v2.1 精度上限突破方向
+
+- [ ] **P1-1：人/兽双向困难样本回流（Active Hard-Case Mining）**
+  - **问题**：野外直立熊、猕猴、川金丝猴易与 `person` 混淆；迷彩/弯腰护林员易被 Stage-1 框成 `animal`。
+  - **优化方案**：用首版 Stage-1 扫描 `frozen/train` 动物图与 `human_action/train` 人图，定向收集：
+    - 动物图上被误判为 `person` 的框 → 回流 Stage-2 强化动物 vs `person` 区分；
+    - 人类图上被误判为 `animal` 的框（与 Bucket A 人框 $\text{IoU} \ge 0.3$）→ 单独作为 Hard `person` 喂进 Stage-2 训练集。
+
+- [ ] **P1-2：红外相机连拍序列多帧时序投票（Event / Burst Aggregation）**
+  - **原理**：野外红外相机通常一次触发 3 连拍或 10 秒内连续触发，单帧常因夜拍模糊/背身/遮挡导致误判或漏检。
+  - **优化方案**：线上推理侧按「同点位 + 时间间隔 $\le 10\text{s}$」聚合成同一事件序列，对同序列框做物种概率加权融合与空图一致性校验——**零训练成本，通常可稳定提升实际业务物种准确率 3~6 pt**。
+
+- [ ] **P1-3：Stage-2 更大主干 / 更高裁剪分辨率消融实验**
+  - **现状**：当前 Stage-2 为 `dinov2-with-registers-base`（86.6M, $224 \times 224$），单图推理 ~12~18ms @ T4。
+  - **优化方案**：若后续业务允许 Stage-2 耗时放宽到 ~35ms，可测试：
+    1. `dinov2-with-registers-base` 提升输入分辨率至 $280 \times 280$ 或 $336 \times 336$（利好鹿角/羽纹/幼体细微特征）；
+    2. 升级主干至 `facebook/dinov2-with-registers-large`（304M，开启 gradient checkpointing 适配 T4 16GB）。
+
+- [ ] **P1-4：按需低成本扩展 `vehicle`（车辆）类别**
+  - **现状**：已下载的 `md_v1000.0.0-redwood.pt` 原生支持 `{1: animal, 2: person, 3: vehicle}`。
+  - **优化方案**：如保护区需要同时告警非法车辆/摩托车入区，可直接用 MegaDetector 标出 `vehicle` 框，将 Stage-1 升级为 3 类（`animal / person / vehicle`）。
+
+- [ ] **P1-5：Stage-2 置信度温度缩放校准（Temperature Scaling）**
+  - **优化方案**：训练完成后在独立验证集上为物种头、`bg` 拒识头和性别/年龄头拟合温度参数 $T$，改善低置信样本的 ECE（期望校准误差），让人工复核分流阈值（如“低置信自动转人工审核”）更可靠。
+
+---
+
+### P2 — 工程与线上部署优化
+
+- [ ] **P2-1：TensorRT FP16 导出与动态 Batch 端到端推理封装**
+  - 纯净版 Stage-1（`YOLO11l nc=2`）与 Stage-2（`DINOv2-reg-base`）均无复杂自定义算子，导出 ONNX + TensorRT FP16 后预计吞吐提升 $2\sim3\times$（单张 T4 空图 ~4ms、含动物图 ~12ms）。
+- [ ] **P2-2：Stage-2 动物属性长尾均衡加强（Rare Attribute Oversampling）**
+  - 当前 `sample_balanced_epoch_indices` 按物种平方根均衡采样，物种内均匀抽框；后续可在物种池内对稀缺 `亚成体 / 幼体 / 少数性别` 增加温和重加权，进一步拉升稀有性别/年龄准确率。
+- [ ] **P2-3：推理端批量目录/API 服务脚本化**
+  - 沉淀标准单图/批量目录推理工具 `tools/pbiomon_cascade_v2_infer.py`，直接输出结构化 JSON（`status: empty|person|animal` + 框坐标 + 物种/性别/年龄 + 置信度）和可选可视化结果图。
+
+---
+
+## 四、持续监控巡检日志
+
+| 时间（+08:00） | 节点 / 任务 | 状态与核心指标 | 备注 / 动作 |
+| :--- | :--- | :--- | :--- |
+| 2026-12-30 17:49 | `image1` Stage-1 `YOLO11l @ 800px` | Ep1/40 step `958/13823` (6.9%), `2.4 it/s` (~150 img/s), 8×T4 94~100%, 8.35 GiB/卡, `box=1.460 / cls=1.810 / dfl=1.681` | 缓存 100% 命中，Loss 下降丝滑健康；已挂每 2 小时自动巡检 |
