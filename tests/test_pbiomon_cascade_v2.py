@@ -306,6 +306,17 @@ class TestStage2ExtraPersonClass(unittest.TestCase):
         self.assertEqual(sum(1 for pool, _ in idxs if pool == 1), 10)
         self.assertEqual(sum(1 for pool, _ in idxs if pool == 2), 6)
 
+    def test_stage1_v2_defaults_safe_adamw_warmup_bias_lr(self):
+        import pbiomon_train_stage1_v2 as s1
+        old_argv = sys.argv
+        try:
+            sys.argv = ["pbiomon_train_stage1_v2.py", "train", "--data", "d.yaml", "--weights", "w.pt", "--project", "p"]
+            parsed = s1.parse_args()
+            self.assertEqual(parsed.warmup_bias_lr, 0.0)
+            self.assertLessEqual(parsed.warmup_bias_lr, parsed.lr0)
+        finally:
+            sys.argv = old_argv
+
 
 if __name__ == "__main__":
     unittest.main()

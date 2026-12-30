@@ -170,6 +170,12 @@ def cmd_train(args: argparse.Namespace) -> None:
             else:
                 super().final_eval()
 
+    if float(args.warmup_bias_lr) > float(args.lr0):
+        raise ValueError(
+            f"AdamW warmup_bias_lr ({args.warmup_bias_lr}) must not exceed lr0 ({args.lr0}); "
+            "Ultralytics default 0.1 causes BN/cls bias explosion under AdamW."
+        )
+
     model = YOLO(str(args.weights), task="detect")
     train_kwargs: dict[str, Any] = dict(
         data=str(args.data),
@@ -188,6 +194,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         cos_lr=True,
         weight_decay=float(args.weight_decay),
         warmup_epochs=float(args.warmup_epochs),
+        warmup_bias_lr=float(args.warmup_bias_lr),
         box=float(args.box_gain),
         dfl=float(args.dfl_gain),
         cls=float(args.cls_gain),
@@ -606,6 +613,7 @@ def parse_args() -> argparse.Namespace:
     tr.add_argument("--lrf", type=float, default=0.01)
     tr.add_argument("--weight-decay", type=float, default=0.01)
     tr.add_argument("--warmup-epochs", type=float, default=3.0)
+    tr.add_argument("--warmup-bias-lr", type=float, default=0.0)
     tr.add_argument("--box-gain", type=float, default=7.5)
     tr.add_argument("--dfl-gain", type=float, default=1.5)
     tr.add_argument("--cls-gain", type=float, default=0.7)

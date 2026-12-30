@@ -38,6 +38,7 @@
 3. **MegaDetector v1000 Redwood 补捞与严格门限**：从国内 `hf-mirror.com` 拉取官方 `md_v1000.0.0-redwood.pt` 隔离运行，补捞门槛经目检定为 `conf >= 0.65`（避开 `0.50~0.65` 的极窄边缘条与手部局框），将 `human_action/train` 可用率从 60.22% 提至 **84.23%**，夜间红外从 42.54% 提至 **75.77%**。
 4. **88.4 万混合路径 `.cache` 扫描触发 NCCL 超时**：Ultralytics 默认全量 JPEG 解码扫描 88.4 万图耗时 ~2.8 小时，会导致多卡 NCCL barrier 30 分钟超时；已实现 `pbiomon_cascade_v2_dataset.py --prebuild-cache-only` 复用 `frozen` 缓存 + 32 线程仅读 JPEG 头，耗时压至 **4 分 32 秒**，并放宽 NCCL 超时至 60 分钟。
 5. **动物图 `bg` 挖掘防漏标污染**：`mine-stage2-crops` 已升级为**优先从 100% 纯空拍图（`no_target`）挖误检框**，动物图里额外施加 `conf <= 0.65` 上限，避免把标注员漏标的角落真动物误教成 `bg`。
+6. **Stage-1 `AdamW + warmup_bias_lr=0.1` 偏置爆炸修复**：首次 Ep2 验证出现 `val/cls_loss=41390.1 / mAP50=0.00067`（Ep1 已高达 `mAP50=0.888`），定位为未显式覆盖 Ultralytics 默认 `warmup_bias_lr=0.1`（仅适用于 SGD，在 AdamW 下导致 BN/cls bias 以 $100\times$ 步长爆炸）；已在 [pbiomon_train_stage1_v2.py](file:///Users/yuzhong/code/object_detection/tools/pbiomon_train_stage1_v2.py) 强制默认 `warmup_bias_lr=0.0` 并增加防呆校验 + 单元测试，从头秒级重拉。
 
 ---
 
@@ -110,3 +111,5 @@
 | 时间（+08:00） | 节点 / 任务 | 状态与核心指标 | 备注 / 动作 |
 | :--- | :--- | :--- | :--- |
 | 2026-12-30 17:49 | `image1` Stage-1 `YOLO11l @ 800px` | Ep1/40 step `958/13823` (6.9%), `2.4 it/s` (~150 img/s), 8×T4 94~100%, 8.35 GiB/卡, `box=1.460 / cls=1.810 / dfl=1.681` | 缓存 100% 命中，Loss 下降丝滑健康；已挂每 2 小时自动巡检 |
+| 2026-12-30 19:19 | `image1` Stage-1 + `image2+3` B-v4 | `image1`: Ep1/40 step `13513/13823` (97.8%), `2.4 it/s` 全程零掉速, 8×T4 95~100%, 66~69°C, `box=1.418 / cls=1.719 / dfl=1.670`; `image2+3`: B-v4 99~100% 稳态运行中（10.8 GiB/卡），B-v5 自动接力常驻 | `image1` `workers=2` 在 88.4 万集上全程零掉速（~98 min/ep），2 分钟后进入 Ep1 首次 24,245 张验证 |
+| 2026-12-30 21:20 | `image1` Stage-1 修复重启 + `image2+3` B-v5 自动接力成功 | `image2+3`: **B-v4 80轮完结**（`20:00:15`, `best_main_ge10=0.2935@Ep46`），**B-v5 于 `20:18:58` 自动接力成功**！Ep1 Archive `mAP50=0.1204 / sp_mAP50=0.2126 / Gender=72.4% / Age=93.7%`，现已稳态跑至 Ep2（`303 img/s`, 8.8 GiB/卡, 93~100%）。<br>`image1`: Ep1 飙至 **`mAP50=0.8880 / mAP50-95=0.6200`**，但 Ep2 捕获 `warmup_bias_lr=0.1` 致 `val/cls_loss=41390` 爆炸 | 已立刻修复 `warmup_bias_lr=0.0` + 防呆校验，归档旧目录并复用 `.cache` 秒级重启 Stage-1 8×T4 |
