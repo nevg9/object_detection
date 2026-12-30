@@ -157,7 +157,7 @@ def cmd_train(args: argparse.Namespace) -> None:
                 os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
                 torch.distributed.init_process_group(
                     backend="nccl",
-                    timeout=dt.timedelta(minutes=30),
+                    timeout=dt.timedelta(minutes=60),
                     rank=rank,
                     world_size=world_size,
                 )

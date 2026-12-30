@@ -351,6 +351,157 @@ def build_stage1_dataset(args: argparse.Namespace) -> None:
     print(json.dumps(stats, ensure_ascii=False, indent=2), flush=True)
 
 
+def prebuild_ultralytics_caches(
+    frozen_dir: Path,
+    stage1_dir: Path,
+    *,
+    human_records_paths: list[Path] | None = None,
+    workers: int = 32,
+) -> dict[str, str]:
+    """Fast pre-builder for Ultralytics `.cache` files (reuses frozen caches + header-only PIL reads).
+
+    Turns a ~2.5-hour full-JPEG scan into ~25 seconds and prevents DDP barrier timeouts on 8xT4.
+    """
+    import numpy as np
+    from PIL import Image
+    from ultralytics.data.dataset import YOLODataset
+    from ultralytics.data.utils import get_hash, img2label_paths, save_dataset_cache_file
+
+    human_ids = _load_frozen_human_class_ids(frozen_dir)
+    mirror_root = (stage1_dir / "frozen_2cls").resolve()
+    frozen_resolved = frozen_dir.resolve()
+
+    # 1. Load existing frozen train.cache & test.cache into a fast im_file -> (shape, cls, bboxes) lookup
+    frozen_lookup: dict[str, tuple[tuple[int, int], np.ndarray, np.ndarray]] = {}
+    cache_version = "1.0.13"
+    for cname in ("train.cache", "test.cache"):
+        cpath = frozen_resolved / "labels" / cname
+        if not cpath.is_file():
+            continue
+        cdata = np.load(cpath, allow_pickle=True).item()
+        cache_version = str(cdata.get("version", cache_version))
+        for lb in cdata.get("labels", []):
+            src_im = Path(lb["im_file"])
+            try:
+                rel = src_im.relative_to(frozen_resolved)
+            except ValueError:
+                continue
+            mapped_im = str(mirror_root / rel)
+            cls_arr = np.asarray(lb["cls"], dtype=np.float32)
+            if len(cls_arr) > 0:
+                new_cls = np.isin(cls_arr.astype(np.int64), list(human_ids)).astype(np.float32)
+                bboxes = np.asarray(lb["bboxes"], dtype=np.float32)
+            else:
+                new_cls = np.zeros((0, 1), dtype=np.float32)
+                bboxes = np.zeros((0, 4), dtype=np.float32)
+            frozen_lookup[mapped_im] = (tuple(lb["shape"]), new_cls, bboxes)
+
+    # 2. Load known (h, w) shapes for human_action images from autolabel records
+    known_shapes: dict[str, tuple[int, int]] = {}
+    for rec_p in human_records_paths or []:
+        if rec_p.is_file():
+            for rec in read_jsonl_gz(rec_p):
+                known_shapes[str(Path(rec["image"]).resolve())] = (int(rec["h"]), int(rec["w"]))
+
+    def _read_shape_and_label(pair: tuple[str, str]) -> dict[str, Any] | None:
+        im_str, lbl_str = pair
+        hit = frozen_lookup.get(im_str)
+        if hit is not None:
+            shape, cls_arr, bboxes = hit
+            return {
+                "im_file": im_str,
+                "shape": shape,
+                "cls": cls_arr,
+                "bboxes": bboxes,
+                "segments": [],
+                "keypoints": None,
+                "normalized": True,
+                "bbox_format": "xywh",
+            }
+        shape = known_shapes.get(im_str)
+        if shape is None:
+            try:
+                with Image.open(im_str) as im:
+                    w, h = im.size
+                    # Apply EXIF transpose orientation check matching Ultralytics exif_size
+                    exif = im.getexif()
+                    orient = exif.get(274, 1) if exif else 1
+                    if orient in (6, 8):
+                        w, h = h, w
+                shape = (int(h), int(w))
+            except Exception:
+                return None
+
+        lbl_p = Path(lbl_str)
+        cls_list: list[list[float]] = []
+        box_list: list[list[float]] = []
+        if lbl_p.is_file():
+            raw = lbl_p.read_text(encoding="utf-8").splitlines()
+            for line in raw:
+                parts = line.strip().split()
+                if len(parts) >= 5:
+                    cls_list.append([float(parts[0])])
+                    box_list.append([float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])])
+        if cls_list:
+            cls_arr = np.asarray(cls_list, dtype=np.float32)
+            bboxes = np.asarray(box_list, dtype=np.float32)
+        else:
+            cls_arr = np.zeros((0, 1), dtype=np.float32)
+            bboxes = np.zeros((0, 4), dtype=np.float32)
+        return {
+            "im_file": im_str,
+            "shape": shape,
+            "cls": cls_arr,
+            "bboxes": bboxes,
+            "segments": [],
+            "keypoints": None,
+            "normalized": True,
+            "bbox_format": "xywh",
+        }
+
+    created: dict[str, str] = {}
+    for split_name, txt_name in (("train", "train.txt"), ("val", "val_combined.txt")):
+        txt_path = stage1_dir / txt_name
+        if not txt_path.is_file():
+            continue
+        # Match Ultralytics BaseDataset.get_img_files exact file ordering (sorted!)
+        raw_lines = [s.strip() for s in txt_path.read_text(encoding="utf-8").splitlines() if s.strip()]
+        im_files = sorted(raw_lines)
+        label_files = img2label_paths(im_files)
+        cache_path = Path(label_files[0]).parent.with_suffix(".cache")
+        scan_args = (False, 2, None, False)
+        cache_hash = get_hash(label_files + im_files + [str(scan_args)])
+
+        labels: list[dict[str, Any]] = []
+        n_empty = 0
+        n_corrupt = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for item in ex.map(_read_shape_and_label, zip(im_files, label_files)):
+                if item is None:
+                    n_corrupt += 1
+                    continue
+                if len(item["cls"]) == 0:
+                    n_empty += 1
+                labels.append(item)
+
+        n_total = len(im_files)
+        n_found = len(labels)
+        cache_dict = {
+            "labels": labels,
+            "hash": cache_hash,
+            "results": (n_found, 0, n_empty, n_corrupt, n_total),
+            "msgs": [],
+        }
+        save_dataset_cache_file(f"{split_name}: ", cache_path, cache_dict, cache_version)
+        created[split_name] = str(cache_path)
+        print(
+            f"[prebuild-cache {split_name}] path={cache_path} total={n_total} found={n_found} "
+            f"empty={n_empty} corrupt={n_corrupt}",
+            flush=True,
+        )
+    return created
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build 2-class Stage-1 YOLO dataset for Cascade v2.")
     p.add_argument("--frozen", required=True)
@@ -365,8 +516,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-include-bucket-b", dest="include_bucket_b", action="store_false")
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--prebuild-cache-only", action="store_true")
     return p.parse_args()
 
 
 if __name__ == "__main__":
-    build_stage1_dataset(parse_args())
+    _args = parse_args()
+    if _args.prebuild_cache_only:
+        rec_paths = [
+            Path(p) for p in (_args.human_autolabel_records, _args.human_test_autolabel_records) if p
+        ]
+        prebuild_ultralytics_caches(
+            Path(_args.frozen),
+            Path(_args.out_dir),
+            human_records_paths=rec_paths,
+            workers=max(16, int(_args.workers)),
+        )
+    else:
+        build_stage1_dataset(_args)
