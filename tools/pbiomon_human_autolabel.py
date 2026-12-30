@@ -437,11 +437,25 @@ def run_autolabel(args: argparse.Namespace) -> None:
     )
     shard = all_images[rank::world_size]
 
-    person_model = YOLO(str(args.person_teacher), task="detect")
+    person_model = None
+    md_detector = None
     animal_model = None
-    if args.animal_checker:
-        pbiomon_attr_head.install_attr_criterion_hook()
-        animal_model = YOLO(str(args.animal_checker), task="detect")
+    if args.teacher_backend == "megadetector":
+        from megadetector.detection.pytorch_detector import PTDetector
+        from PIL import Image as PILImage
+
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        md_detector = PTDetector(str(args.person_teacher))
+        if torch.cuda.is_available():
+            target_dev = torch.device(f"cuda:{local_rank}")
+            md_detector.device = target_dev
+            md_detector.model.to(target_dev)
+    else:
+        person_model = YOLO(str(args.person_teacher), task="detect")
+        if args.animal_checker:
+            pbiomon_attr_head.install_attr_criterion_hook()
+            animal_model = YOLO(str(args.animal_checker), task="detect")
 
     records: list[dict[str, Any]] = []
     t0 = time.time()
@@ -450,69 +464,29 @@ def run_autolabel(args: argparse.Namespace) -> None:
     raw_person_conf = min(0.05, float(args.person_box_conf))
     raw_animal_conf = min(0.20, float(args.animal_gray_low))
 
-    for start in range(0, len(shard), bs):
-        chunk = shard[start : start + bs]
-        # Read images once via cv2 so extensionless/corrupt images are handled safely and is_ir is exact
-        valid_paths: list[Path] = []
-        valid_bgrs: list[np.ndarray] = []
-        for p in chunk:
-            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+    if md_detector is not None:
+        # MegaDetector v1000 Redwood natively emits BOTH person ('2') and animal ('1') boxes at 1280px
+        for idx_i, img_path in enumerate(shard):
+            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
             if bgr is None or bgr.size == 0:
                 continue
-            valid_paths.append(p)
-            valid_bgrs.append(bgr)
-        if not valid_paths:
-            continue
-
-        p_results = person_model.predict(
-            source=valid_bgrs,
-            imgsz=int(args.person_imgsz),
-            conf=raw_person_conf,
-            iou=0.60,
-            classes=[int(args.person_class_index)],
-            max_det=30,
-            half=torch.cuda.is_available(),
-            device=device,
-            verbose=False,
-        )
-
-        a_results = None
-        if animal_model is not None:
-            a_results = animal_model.predict(
-                source=valid_bgrs,
-                imgsz=int(args.animal_imgsz),
-                conf=raw_animal_conf,
-                iou=0.65,
-                agnostic_nms=True,
-                max_det=30,
-                half=torch.cuda.is_available(),
-                device=device,
-                verbose=False,
-            )
-
-        for idx, (img_path, bgr, pres) in enumerate(zip(valid_paths, valid_bgrs, p_results)):
             h, w = bgr.shape[:2]
             is_ir = bool(is_night_ir_bgr(bgr))
-
+            pil_img = PILImage.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            res = md_detector.generate_detections_one_image(
+                pil_img, image_id=str(img_path), detection_threshold=raw_person_conf
+            )
             p_dets: list[dict[str, Any]] = []
-            if pres.boxes is not None and len(pres.boxes) > 0:
-                for box, score in zip(
-                    pres.boxes.xyxy.detach().cpu().numpy(),
-                    pres.boxes.conf.detach().cpu().numpy(),
-                ):
-                    p_dets.append({"xyxy": box.tolist(), "conf": float(score)})
-
             a_dets: list[dict[str, Any]] = []
-            if a_results is not None:
-                ares = a_results[idx]
-                if ares.boxes is not None and len(ares.boxes) > 0:
-                    for box, score, cid in zip(
-                        ares.boxes.xyxy.detach().cpu().numpy(),
-                        ares.boxes.conf.detach().cpu().numpy(),
-                        ares.boxes.cls.detach().cpu().numpy().astype(int),
-                    ):
-                        a_dets.append({"xyxy": box.tolist(), "conf": float(score), "cls": int(cid)})
-
+            for det in res.get("detections") or []:
+                cat = str(det.get("category", ""))
+                conf = float(det.get("conf", 0.0))
+                bx, by, bw, bh = det.get("bbox", [0.0, 0.0, 0.0, 0.0])
+                xyxy = [bx * w, by * h, (bx + bw) * w, (by + bh) * h]
+                if cat == "2":
+                    p_dets.append({"xyxy": xyxy, "conf": conf})
+                elif cat == "1" and conf >= raw_animal_conf:
+                    a_dets.append({"xyxy": xyxy, "conf": conf, "cls": 0})
             classified = classify_human_image_boxes(
                 p_dets,
                 a_dets,
@@ -531,13 +505,101 @@ def run_autolabel(args: argparse.Namespace) -> None:
                 "w": int(w),
                 "h": int(h),
                 "is_ir": is_ir,
+                "teacher": "md_v1000_redwood",
                 **classified,
             })
+            if rank == 0 and ((idx_i + 1) % 100 == 0 or (idx_i + 1) == len(shard)):
+                rate = (idx_i + 1) / max(time.time() - t0, 1e-3)
+                print(f"[md-autolabel rank=0] {idx_i + 1}/{len(shard)} imgs ({rate:.1f} img/s/gpu)", flush=True)
+    else:
+        for start in range(0, len(shard), bs):
+            chunk = shard[start : start + bs]
+            # Read images once via cv2 so extensionless/corrupt images are handled safely and is_ir is exact
+            valid_paths: list[Path] = []
+            valid_bgrs: list[np.ndarray] = []
+            for p in chunk:
+                bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                if bgr is None or bgr.size == 0:
+                    continue
+                valid_paths.append(p)
+                valid_bgrs.append(bgr)
+            if not valid_paths:
+                continue
 
-        if rank == 0 and ((start // bs) % 10 == 0 or start + bs >= len(shard)):
-            done = min(start + bs, len(shard))
-            rate = done / max(time.time() - t0, 1e-3)
-            print(f"[autolabel rank=0] {done}/{len(shard)} imgs ({rate:.1f} img/s/gpu)", flush=True)
+            p_results = person_model.predict(
+                source=valid_bgrs,
+                imgsz=int(args.person_imgsz),
+                conf=raw_person_conf,
+                iou=0.60,
+                classes=[int(args.person_class_index)],
+                max_det=30,
+                half=torch.cuda.is_available(),
+                device=device,
+                verbose=False,
+            )
+
+            a_results = None
+            if animal_model is not None:
+                a_results = animal_model.predict(
+                    source=valid_bgrs,
+                    imgsz=int(args.animal_imgsz),
+                    conf=raw_animal_conf,
+                    iou=0.65,
+                    agnostic_nms=True,
+                    max_det=30,
+                    half=torch.cuda.is_available(),
+                    device=device,
+                    verbose=False,
+                )
+
+            for idx, (img_path, bgr, pres) in enumerate(zip(valid_paths, valid_bgrs, p_results)):
+                h, w = bgr.shape[:2]
+                is_ir = bool(is_night_ir_bgr(bgr))
+
+                p_dets: list[dict[str, Any]] = []
+                if pres.boxes is not None and len(pres.boxes) > 0:
+                    for box, score in zip(
+                        pres.boxes.xyxy.detach().cpu().numpy(),
+                        pres.boxes.conf.detach().cpu().numpy(),
+                    ):
+                        p_dets.append({"xyxy": box.tolist(), "conf": float(score)})
+
+                a_dets: list[dict[str, Any]] = []
+                if a_results is not None:
+                    ares = a_results[idx]
+                    if ares.boxes is not None and len(ares.boxes) > 0:
+                        for box, score, cid in zip(
+                            ares.boxes.xyxy.detach().cpu().numpy(),
+                            ares.boxes.conf.detach().cpu().numpy(),
+                            ares.boxes.cls.detach().cpu().numpy().astype(int),
+                        ):
+                            a_dets.append({"xyxy": box.tolist(), "conf": float(score), "cls": int(cid)})
+
+                classified = classify_human_image_boxes(
+                    p_dets,
+                    a_dets,
+                    w,
+                    h,
+                    person_conf_keep=float(args.person_conf_keep),
+                    person_box_conf=float(args.person_box_conf),
+                    min_box_area=float(args.min_box_area),
+                    animal_person_iou_ignore=float(args.animal_person_iou_ignore),
+                    animal_gray_low=float(args.animal_gray_low),
+                    animal_high_keep=float(args.animal_high_keep),
+                )
+                records.append({
+                    "image": str(img_path),
+                    "stem": img_path.stem,
+                    "w": int(w),
+                    "h": int(h),
+                    "is_ir": is_ir,
+                    **classified,
+                })
+
+            if rank == 0 and ((start // bs) % 10 == 0 or start + bs >= len(shard)):
+                done = min(start + bs, len(shard))
+                rate = done / max(time.time() - t0, 1e-3)
+                print(f"[autolabel rank=0] {done}/{len(shard)} imgs ({rate:.1f} img/s/gpu)", flush=True)
 
     merged_path = out_dir / "autolabel_records.jsonl.gz"
     if world_size == 1:
@@ -582,7 +644,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--image-dir", default="")
     p.add_argument("--image-list", default="")
     p.add_argument("--max-images", type=int, default=0)
-    p.add_argument("--person-teacher", default="", help="Path to COCO pretrained YOLO weights (e.g. yolo11x.pt)")
+    p.add_argument("--person-teacher", default="", help="Path to COCO pretrained YOLO or MegaDetector weights")
+    p.add_argument("--teacher-backend", choices=("ultralytics", "megadetector"), default="ultralytics")
     p.add_argument("--person-class-index", type=int, default=0, help="COCO person class index (0)")
     p.add_argument("--person-imgsz", type=int, default=1280)
     p.add_argument("--animal-checker", default="", help="Optional wildlife detector (e.g. B_v4_best_archive.pt)")
