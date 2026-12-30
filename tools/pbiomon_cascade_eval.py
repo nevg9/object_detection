@@ -336,8 +336,8 @@ def evaluate_cascade_records(
     alpha: float = 0.5,
     beta: float = 0.0,
     gate_conf: float | None = None,
-    top_k_exact: int = 3,
-    top_k_species: int = 3,
+    top_k_exact: int = 12,
+    top_k_species: int = 5,
     min_score: float = 0.001,
     attr_conf_thr: float = 0.25,
 ) -> dict[str, Any]:

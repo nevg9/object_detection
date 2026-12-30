@@ -50,6 +50,9 @@ class _BackboneWrapper(nn.Module):
 
             if pretrained:
                 self.net = _ModelCls.from_pretrained(repo, cache_dir=cache_dir)
+            elif cache_dir:
+                cfg = _CfgCls.from_pretrained(repo, cache_dir=cache_dir)
+                self.net = _ModelCls(cfg)
             else:
                 cfg = _CfgCls(
                     hidden_size=128,
