@@ -121,6 +121,7 @@ def extract_stage1_proposals(
     out_path: Path,
     *,
     registry: list[dict[str, Any]],
+    frozen_dir: Path | None = None,
     imgsz: int = 640,
     conf: float = 0.05,
     nms_iou: float = 0.65,
@@ -142,7 +143,14 @@ def extract_stage1_proposals(
     cls_to_g = schema["cls_to_g"]
     cls_to_a = schema["cls_to_a"]
 
-    all_images = [Path(line.strip()) for line in image_list_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    base_dir = frozen_dir if frozen_dir is not None else image_list_path.parent
+    all_images = []
+    for line in image_list_path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        p = Path(s)
+        all_images.append(p if p.is_absolute() else (base_dir / p))
     if max_images > 0:
         all_images = all_images[:max_images]
     shard = all_images[rank::world_size]
@@ -607,6 +615,7 @@ def main():
             args.image_list,
             args.out,
             registry=registry,
+            frozen_dir=args.frozen,
             imgsz=args.imgsz,
             conf=args.conf,
             nms_iou=args.nms_iou,

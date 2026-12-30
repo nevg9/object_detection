@@ -62,11 +62,13 @@ def build_or_load_train_box_index(
     cls_to_g = schema["cls_to_g"]
     cls_to_a = schema["cls_to_a"]
 
-    train_list = [
-        Path(line.strip())
-        for line in (frozen_dir / "train.txt").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    train_list = []
+    for line in (frozen_dir / "train.txt").read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        p = Path(s)
+        train_list.append(p if p.is_absolute() else (frozen_dir / p))
     if max_images > 0:
         train_list = train_list[:max_images]
 
