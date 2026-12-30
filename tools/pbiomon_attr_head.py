@@ -164,6 +164,8 @@ class AttrDetect(Detect):
         attr_gender_gain: float | None = None,
         attr_age_gain: float | None = None,
         attr_known_weight: float | None = None,
+        attr_dropout: float = 0.0,
+        attr_label_smoothing: float = 0.0,
     ):
         # Build cv2 (box) and cv3 (species) using Detect.__init__ with nc=nc_sp
         super().__init__(nc=nc_sp, reg_max=reg_max, end2end=False, ch=ch)
@@ -186,6 +188,8 @@ class AttrDetect(Detect):
             if attr_known_weight is not None
             else (0.35 if self.film_v4 else (0.40 if self.use_film else 0.30))
         )
+        self.attr_dropout = float(attr_dropout)
+        self.attr_label_smoothing = float(attr_label_smoothing)
 
         c3 = max(ch[0], min(self.nc_sp, 100)) if ch else 256
 
@@ -333,6 +337,9 @@ class AttrDetect(Detect):
         a_gamma, a_beta = self.age_film(e_sp).chunk(2, dim=-1)
         a_mod = (1.0 + 0.5 * torch.tanh(a_gamma)) * self.age_norm(h_age) + a_beta
         a_feat = a_mod + self.age_mlp(a_mod)
+        drop_p = float(getattr(self, "attr_dropout", 0.0))
+        if drop_p > 0.0 and self.training:
+            a_feat = F.dropout(a_feat, p=drop_p, training=True)
         age = torch.einsum("mc,mkc->mk", a_feat, self.age_out_weight[scale_idx]) + self.age_out_bias[scale_idx]
 
         p_age_det = _decode_age_probs(age.detach(), dim=-1).to(e_sp.dtype)
@@ -340,6 +347,8 @@ class AttrDetect(Detect):
         g_gamma, g_beta = self.gender_film(e_ga).chunk(2, dim=-1)
         g_mod = (1.0 + 0.5 * torch.tanh(g_gamma)) * self.gender_norm(h_gender) + g_beta
         g_feat = g_mod + self.gender_mlp(g_mod)
+        if drop_p > 0.0 and self.training:
+            g_feat = F.dropout(g_feat, p=drop_p, training=True)
         gender = (
             torch.einsum("mc,mkc->mk", g_feat, self.gender_out_weight[scale_idx]) + self.gender_out_bias[scale_idx]
         )
@@ -534,6 +543,9 @@ class AttrDetectionLoss(v8DetectionLoss):
         self.attr_gender_gain = float(getattr(self.hyp, "cls_gender", default_g))
         self.attr_age_gain = float(getattr(self.hyp, "cls_age", default_a))
         self.known_weight = float(getattr(self.hyp, "attr_known_weight", default_kw))
+        self.attr_label_smoothing = float(
+            getattr(self.hyp, "attr_label_smoothing", getattr(m, "attr_label_smoothing", 0.0))
+        )
 
     @staticmethod
     def _weighted_mean(per_sample_loss: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -642,7 +654,9 @@ class AttrDetectionLoss(v8DetectionLoss):
             # Gender direction CE: ONLY on boxes labeled male(1) or female(2), weighted by TAL quality
             mg = fg_g > 0
             if mg.any():
-                ce_g = F.cross_entropy(pg_fg[mg, 1:3], fg_g[mg] - 1, reduction="none")
+                ce_g = F.cross_entropy(
+                    pg_fg[mg, 1:3], fg_g[mg] - 1, reduction="none", label_smoothing=self.attr_label_smoothing
+                )
                 attr_loss = attr_loss + self.attr_gender_gain * self._weighted_mean(ce_g, fg_q[mg])
             # Gender observability BCE: ONLY on species with gendered variants
             mgk = sp_has_gender[fg_sp]
@@ -659,7 +673,13 @@ class AttrDetectionLoss(v8DetectionLoss):
             if ma.any():
                 age_w = getattr(self.head, "age_dir_weights", None)
                 age_w = age_w.to(device=self.device, dtype=torch.float32) if age_w is not None else None
-                ce_a = F.cross_entropy(pa_fg[ma, 1:4], fg_a[ma] - 1, weight=age_w, reduction="none")
+                ce_a = F.cross_entropy(
+                    pa_fg[ma, 1:4],
+                    fg_a[ma] - 1,
+                    weight=age_w,
+                    reduction="none",
+                    label_smoothing=self.attr_label_smoothing,
+                )
                 attr_loss = attr_loss + self.attr_age_gain * self._weighted_mean(ce_a, fg_q[ma])
             # Age observability BCE: ONLY on species with age variants
             mak = sp_has_age[fg_sp]
@@ -721,6 +741,8 @@ def upgrade_model_to_attr_detect(
     cls_gender: float | None = None,
     cls_age: float | None = None,
     attr_known_weight: float | None = None,
+    attr_dropout: float = 0.0,
+    attr_label_smoothing: float = 0.0,
     source_head: nn.Module | None = None,
 ) -> dict[str, Any]:
     """Replace Detect head in-place with AttrDetect while preserving pretrained box & cls stem weights.
@@ -757,6 +779,8 @@ def upgrade_model_to_attr_detect(
         attr_gender_gain=cls_gender,
         attr_age_gain=cls_age,
         attr_known_weight=attr_known_weight,
+        attr_dropout=attr_dropout,
+        attr_label_smoothing=attr_label_smoothing,
     )
     new_head.i = old_head.i
     new_head.f = old_head.f
@@ -851,6 +875,8 @@ def upgrade_model_to_attr_detect(
         "attr_gender_gain": new_head.attr_gender_gain,
         "attr_age_gain": new_head.attr_age_gain,
         "attr_known_weight": new_head.attr_known_weight,
+        "attr_dropout": new_head.attr_dropout,
+        "attr_label_smoothing": new_head.attr_label_smoothing,
         "age_dir_weights": [round(float(x), 4) for x in new_head.age_dir_weights.tolist()],
         "channels": ch,
         "species_with_gender": int(sum(schema["sp_has_gender"])),

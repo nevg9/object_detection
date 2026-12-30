@@ -85,6 +85,12 @@ def strategy_training_options(training, strategy):
     watermark_margin = float(merged.get("watermark_margin", 0.08))
     if not (0.0 < watermark_margin < 0.35):
         raise ValueError("training.watermark_margin must be in (0.0, 0.35)")
+    attr_dropout = float(merged.get("attr_dropout", 0.0))
+    if not (0.0 <= attr_dropout < 0.8):
+        raise ValueError("training.attr_dropout must be in [0.0, 0.8)")
+    attr_label_smoothing = float(merged.get("attr_label_smoothing", 0.0))
+    if not (0.0 <= attr_label_smoothing < 0.5):
+        raise ValueError("training.attr_label_smoothing must be in [0.0, 0.5)")
     merged.update({
         "optimizer": optimizer,
         "epochs": epochs,
@@ -124,6 +130,8 @@ def strategy_training_options(training, strategy):
         "attr_known_weight": float(
             merged.get("attr_known_weight", 0.35 if film_v4 else (0.40 if use_film else 0.30))
         ),
+        "attr_dropout": attr_dropout,
+        "attr_label_smoothing": attr_label_smoothing,
         "age_balance_power": float(merged.get("age_balance_power", 0.25 if film_v4 else 0.0)),
         "free_bias": free_bias,
         "protected_adamw": bool(merged.get("protected_adamw", optimizer == "AdamW" and not free_bias)),
@@ -821,6 +829,8 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                     age_balance_power=options["age_balance_power"],
                     cls_gender=options["cls_gender"], cls_age=options["cls_age"],
                     attr_known_weight=options["attr_known_weight"],
+                    attr_dropout=options["attr_dropout"],
+                    attr_label_smoothing=options["attr_label_smoothing"],
                     source_head=source_head,
                 )
                 if leader and not info.get("already_upgraded"):
@@ -837,6 +847,8 @@ def run_training(args, experiment, experiment_digest, run, data, counts, initial
                         "attr_gender_gain": info.get("attr_gender_gain"),
                         "attr_age_gain": info.get("attr_age_gain"),
                         "attr_known_weight": info.get("attr_known_weight"),
+                        "attr_dropout": info.get("attr_dropout"),
+                        "attr_label_smoothing": info.get("attr_label_smoothing"),
                         "age_dir_weights": info.get("age_dir_weights"),
                         "channels": info["channels"],
                         "species_with_gender": info["species_with_gender"],

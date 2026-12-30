@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+"""Multi-GPU DDP trainer for Pbiomon Stage-2 fine-grained wildlife cascade classifier."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import copy
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Dataset
+
+from pbiomon_attr_head import (
+    aggregate_species_train_counts,
+    build_attribute_schema,
+    compute_age_direction_weights,
+)
+from pbiomon_augment import CameraTrapDegrade
+from pbiomon_cascade_eval import evaluate_cascade_records, infer_stage2_on_proposals
+from pbiomon_crop_utils import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+    extract_square_crop,
+    is_night_ir_bgr,
+    label_path_for_image,
+    read_jsonl_gz,
+    write_jsonl_gz,
+    yolo_label_to_xyxy,
+)
+from pbiomon_stage2_model import (
+    SUPPORTED_BACKBONES,
+    Stage2CascadeClassifier,
+    Stage2MultiTaskLoss,
+    build_stage2_from_registry,
+)
+
+
+def build_or_load_train_box_index(
+    frozen_dir: Path,
+    cache_path: Path,
+    registry: list[dict[str, Any]],
+    *,
+    max_images: int = 0,
+) -> list[dict[str, Any]]:
+    """Index all GT boxes in frozen/train.txt (no image pixel reads; fast normalized coords)."""
+    if cache_path.is_file():
+        return read_jsonl_gz(cache_path)
+
+    schema = build_attribute_schema(registry)
+    cls_to_sp = schema["cls_to_sp"]
+    cls_to_g = schema["cls_to_g"]
+    cls_to_a = schema["cls_to_a"]
+
+    train_list = [
+        Path(line.strip())
+        for line in (frozen_dir / "train.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if max_images > 0:
+        train_list = train_list[:max_images]
+
+    items: list[dict[str, Any]] = []
+    for img_path in train_list:
+        lbl_path = label_path_for_image(img_path)
+        if not lbl_path.is_file():
+            continue
+        for line in lbl_path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) < 5:
+                continue
+            cid = int(float(parts[0]))
+            if not (0 <= cid < len(cls_to_sp)):
+                continue
+            xc, yc, bw, bh = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+            if bw <= 0 or bh <= 0:
+                continue
+            items.append({
+                "image": str(img_path),
+                "norm_xywh": [round(xc, 5), round(yc, 5), round(bw, 5), round(bh, 5)],
+                "sp_id": int(cls_to_sp[cid]),
+                "g_id": int(cls_to_g[cid]),
+                "a_id": int(cls_to_a[cid]),
+                "is_bg": False,
+            })
+
+    write_jsonl_gz(cache_path, items)
+    return items
+
+
+def load_hard_negatives(path: Path | None, bg_class_id: int) -> list[dict[str, Any]]:
+    if path is None or not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for row in read_jsonl_gz(path):
+        img = row["image"]
+        w = max(float(row["w"]), 1.0)
+        h = max(float(row["h"]), 1.0)
+        for hn in row.get("hard_negatives") or []:
+            x1, y1, x2, y2 = hn["xyxy"]
+            xc = 0.5 * (x1 + x2) / w
+            yc = 0.5 * (y1 + y2) / h
+            bw = max(x2 - x1, 2.0) / w
+            bh = max(y2 - y1, 2.0) / h
+            out.append({
+                "image": img,
+                "norm_xywh": [round(xc, 5), round(yc, 5), round(bw, 5), round(bh, 5)],
+                "sp_id": int(bg_class_id),
+                "g_id": 0,
+                "a_id": 0,
+                "is_bg": True,
+            })
+    return out
+
+
+def sample_balanced_epoch_indices(
+    pos_items: list[dict[str, Any]],
+    neg_items: list[dict[str, Any]],
+    *,
+    samples_per_epoch: int,
+    bg_ratio: float,
+    sqrt_power: float,
+    seed: int,
+    epoch: int,
+) -> list[tuple[bool, int]]:
+    """Build deterministic SQRT species-balanced epoch sample list of (is_neg, item_index)."""
+    rng = np.random.default_rng(int(seed) + int(epoch) * 1009)
+    n_neg_target = int(round(samples_per_epoch * bg_ratio)) if neg_items else 0
+    n_pos_target = max(samples_per_epoch - n_neg_target, 1)
+
+    by_sp: dict[int, list[int]] = defaultdict(list)
+    for idx, it in enumerate(pos_items):
+        by_sp[int(it["sp_id"])].append(idx)
+
+    sp_ids = sorted(by_sp.keys())
+    sp_counts = np.array([len(by_sp[s]) for s in sp_ids], dtype=np.float64)
+    sp_weights = np.power(sp_counts, float(sqrt_power))
+    sp_weights /= sp_weights.sum()
+
+    chosen_sp = rng.choice(len(sp_ids), size=n_pos_target, replace=True, p=sp_weights)
+    epoch_list: list[tuple[bool, int]] = []
+    for sp_slot in chosen_sp:
+        pool = by_sp[sp_ids[int(sp_slot)]]
+        # Mildly boost scarce gender/age items within the species pool via uniform choice
+        pick = pool[int(rng.integers(0, len(pool)))]
+        epoch_list.append((False, pick))
+
+    if n_neg_target > 0 and neg_items:
+        neg_picks = rng.integers(0, len(neg_items), size=n_neg_target)
+        for ni in neg_picks:
+            epoch_list.append((True, int(ni)))
+
+    rng.shuffle(epoch_list)
+    return epoch_list
+
+
+class Stage2CropTrainDataset(Dataset):
+    """On-the-fly full-res crop dataset with box jitter, camera-trap degradation, and RandomErasing."""
+
+    def __init__(
+        self,
+        pos_items: list[dict[str, Any]],
+        neg_items: list[dict[str, Any]],
+        epoch_indices: list[tuple[bool, int]],
+        *,
+        out_size: int = 224,
+        context_margin: float = 0.12,
+        jitter: float = 0.10,
+        camera_trap_aug: bool = True,
+        random_erasing_prob: float = 0.15,
+        seed: int = 0,
+    ):
+        self.pos_items = pos_items
+        self.neg_items = neg_items
+        self.epoch_indices = epoch_indices
+        self.out_size = int(out_size)
+        self.context_margin = float(context_margin)
+        self.jitter = float(jitter)
+        self.random_erasing_prob = float(random_erasing_prob)
+        self.seed = int(seed)
+        self.degrade = CameraTrapDegrade() if camera_trap_aug else None
+
+    def __len__(self) -> int:
+        return len(self.epoch_indices)
+
+    def __getitem__(self, idx: int):
+        is_neg, item_idx = self.epoch_indices[idx]
+        item = self.neg_items[item_idx] if is_neg else self.pos_items[item_idx]
+        rng = np.random.default_rng(self.seed + idx * 17 + item_idx)
+
+        img_bgr = cv2.imread(item["image"])
+        if img_bgr is None:
+            img_bgr = np.zeros((256, 256, 3), dtype=np.uint8)
+        h_img, w_img = img_bgr.shape[:2]
+        xc, yc, bw, bh = item["norm_xywh"]
+        x1 = (xc - 0.5 * bw) * w_img
+        y1 = (yc - 0.5 * bh) * h_img
+        x2 = (xc + 0.5 * bw) * w_img
+        y2 = (yc + 0.5 * bh) * h_img
+
+        is_ir = is_night_ir_bgr(img_bgr)
+        rgb, meta = extract_square_crop(
+            img_bgr,
+            (x1, y1, x2, y2),
+            context_margin=self.context_margin,
+            jitter=self.jitter,
+            rng=rng,
+            out_size=self.out_size,
+            is_ir=is_ir,
+        )
+
+        # Horizontal flip (valid for ground-level wildlife camera traps)
+        if float(rng.random()) < 0.5:
+            rgb = np.ascontiguousarray(rgb[:, ::-1, :])
+
+        # Camera-trap pixel degradation (ToGray / Blur / Noise / Gamma / CLAHE / JPEG)
+        if self.degrade is not None:
+            bgr_crop = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            bgr_crop = self.degrade({"img": bgr_crop})["img"]
+            rgb = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2RGB)
+            # Re-check IR flag after ToGray so metadata matches the augmented crop
+            if float(is_night_ir_bgr(bgr_crop)) > 0.5:
+                meta[4] = 1.0
+
+        # Mild brightness/contrast jitter
+        if float(rng.random()) < 0.4:
+            alpha = float(rng.uniform(0.85, 1.15))
+            beta = float(rng.uniform(-12.0, 12.0))
+            rgb = np.clip(rgb.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
+
+        tensor = (rgb.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+        # Random erasing on crop background/occlusion to prevent overfitting crop context
+        if self.random_erasing_prob > 0.0 and float(rng.random()) < self.random_erasing_prob:
+            eh = int(rng.uniform(0.08, 0.25) * self.out_size)
+            ew = int(rng.uniform(0.08, 0.25) * self.out_size)
+            ey = int(rng.integers(0, max(1, self.out_size - eh)))
+            ex = int(rng.integers(0, max(1, self.out_size - ew)))
+            tensor[ey : ey + eh, ex : ex + ew, :] = 0.0
+
+        tensor = np.transpose(tensor, (2, 0, 1))
+        return (
+            torch.from_numpy(tensor),
+            torch.from_numpy(meta),
+            torch.tensor(int(item["sp_id"]), dtype=torch.long),
+            torch.tensor(int(item["g_id"]), dtype=torch.long),
+            torch.tensor(int(item["a_id"]), dtype=torch.long),
+        )
+
+
+def update_ema(ema_model: Stage2CascadeClassifier, src_model: Stage2CascadeClassifier, decay: float) -> None:
+    with torch.no_grad():
+        for p_ema, p_src in zip(ema_model.parameters(), src_model.parameters()):
+            p_ema.data.mul_(decay).add_(p_src.data, alpha=1.0 - decay)
+        for b_ema, b_src in zip(ema_model.buffers(), src_model.buffers()):
+            b_ema.copy_(b_src)
+
+
+def build_optimizer(
+    model: Stage2CascadeClassifier,
+    *,
+    backbone_lr: float,
+    head_lr: float,
+    weight_decay: float,
+) -> torch.optim.AdamW:
+    bb_decay, bb_no_decay, hd_decay, hd_no_decay = [], [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        is_no_decay = p.ndim <= 1 or name.endswith(".bias") or "norm" in name.lower() or "logit_scale" in name
+        is_bb = name.startswith("backbone.")
+        if is_bb:
+            (bb_no_decay if is_no_decay else bb_decay).append(p)
+        else:
+            (hd_no_decay if is_no_decay else hd_decay).append(p)
+
+    groups = []
+    if bb_decay:
+        groups.append({"params": bb_decay, "lr": backbone_lr, "weight_decay": weight_decay, "base_lr": backbone_lr})
+    if bb_no_decay:
+        groups.append({"params": bb_no_decay, "lr": backbone_lr, "weight_decay": 0.0, "base_lr": backbone_lr})
+    if hd_decay:
+        groups.append({"params": hd_decay, "lr": head_lr, "weight_decay": weight_decay, "base_lr": head_lr})
+    if hd_no_decay:
+        groups.append({"params": hd_no_decay, "lr": head_lr, "weight_decay": 0.0, "base_lr": head_lr})
+    return torch.optim.AdamW(groups)
+
+
+def set_cosine_lr(optimizer: torch.optim.Optimizer, step: int, total_steps: int, warmup_steps: int, min_mult: float = 0.02) -> None:
+    if step < warmup_steps:
+        mult = max(float(step + 1) / max(warmup_steps, 1), 0.05)
+    else:
+        prog = float(step - warmup_steps) / max(total_steps - warmup_steps, 1)
+        mult = min_mult + 0.5 * (1.0 - min_mult) * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+    for group in optimizer.param_groups:
+        group["lr"] = group["base_lr"] * mult
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--frozen", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--backbone", choices=SUPPORTED_BACKBONES, default="dinov2-reg-base")
+    parser.add_argument("--cache-dir", type=str, default=None)
+    parser.add_argument("--hard-negatives", type=Path, default=None)
+    parser.add_argument("--archive-proposals", type=Path, default=None)
+    parser.add_argument("--imgsz", type=int, default=224)
+    parser.add_argument("--context-margin", type=float, default=0.12)
+    parser.add_argument("--epochs", type=int, default=16)
+    parser.add_argument("--freeze-epochs", type=int, default=2)
+    parser.add_argument("--samples-per-epoch", type=int, default=160000)
+    parser.add_argument("--bg-ratio", type=float, default=0.15)
+    parser.add_argument("--sqrt-power", type=float, default=0.5)
+    parser.add_argument("--batch-per-gpu", type=int, default=64)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--head-lr", type=float, default=4e-4)
+    parser.add_argument("--backbone-lr", type=float, default=4e-5)
+    parser.add_argument("--freeze-head-lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--logit-adj-tau", type=float, default=0.5)
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--eval-interval", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = world_size > 1
+    if is_ddp:
+        torch.cuda.set_device(local_rank)
+        os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+        dist.init_process_group(backend="nccl", timeout=dt.timedelta(minutes=30))
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    leader = rank == 0
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    registry = json.loads((args.frozen / "classes.json").read_bytes())
+    schema = build_attribute_schema(registry)
+    train_class_counts = json.loads((args.frozen / "class-counts.json").read_bytes())["train"]["images"]
+    sp_counts = aggregate_species_train_counts(train_class_counts, schema["cls_to_sp"], schema["nc_sp"])
+    age_weights = compute_age_direction_weights(train_class_counts, schema["cls_to_a"], power=0.25)
+
+    # Index GT boxes on rank 0 first, then broadcast readiness
+    box_cache = args.out / "train_boxes_index.jsonl.gz"
+    if leader:
+        t0 = time.time()
+        pos_items = build_or_load_train_box_index(args.frozen, box_cache, registry)
+        print(f"[stage2] Indexed {len(pos_items)} positive train boxes in {time.time()-t0:.1f}s", flush=True)
+    if is_ddp:
+        dist.barrier()
+    if not leader:
+        pos_items = build_or_load_train_box_index(args.frozen, box_cache, registry)
+    neg_items = load_hard_negatives(args.hard_negatives, bg_class_id=schema["nc_sp"])
+    if leader:
+        print(
+            f"[stage2] backbone={args.backbone} pos={len(pos_items)} hard_neg={len(neg_items)} "
+            f"world={world_size} batch_per_gpu={args.batch_per_gpu}",
+            flush=True,
+        )
+
+    # Load pretrained model (rank 0 first so cache is populated cleanly)
+    if leader:
+        model = build_stage2_from_registry(
+            registry,
+            backbone_name=args.backbone,
+            pretrained=True,
+            cache_dir=args.cache_dir,
+            dropout=args.dropout,
+        )
+    if is_ddp:
+        dist.barrier()
+    if not leader:
+        model = build_stage2_from_registry(
+            registry,
+            backbone_name=args.backbone,
+            pretrained=True,
+            cache_dir=args.cache_dir,
+            dropout=args.dropout,
+        )
+    model.set_priors(sp_counts, age_weights)
+    model.to(device)
+
+    ema_model = copy.deepcopy(model).eval()
+    for p in ema_model.parameters():
+        p.requires_grad_(False)
+
+    criterion = Stage2MultiTaskLoss(
+        model,
+        logit_adj_tau=args.logit_adj_tau,
+        label_smoothing=args.label_smoothing,
+    )
+
+    archive_records = read_jsonl_gz(args.archive_proposals) if (leader and args.archive_proposals and args.archive_proposals.is_file()) else None
+    if leader and archive_records is not None:
+        s1_base = evaluate_cascade_records(archive_records, None, schema=schema, train_class_counts=train_class_counts)
+        print(
+            f"[Stage-1 Archive Baseline] Exact mAP50={s1_base['exact_1283']['mAP50']:.4f} "
+            f"mAP95={s1_base['exact_1283']['mAP50-95']:.4f} wAP50={s1_base['exact_1283']['wAP50']:.4f} "
+            f"sp_mAP50={s1_base['species_431']['mAP50']:.4f} "
+            f"G={s1_base['attributes_at_025']['gender_acc']} A={s1_base['attributes_at_025']['age_acc']}",
+            flush=True,
+        )
+        (args.out / "stage1-baseline.json").write_text(json.dumps(s1_base, indent=2) + "\n", encoding="utf-8")
+
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    config_payload = {
+        "backbone": args.backbone,
+        "imgsz": args.imgsz,
+        "context_margin": args.context_margin,
+        "embed_dim": model.embed_dim,
+        "sp_emb_dim": model.sp_emb_dim,
+        "epochs": args.epochs,
+        "freeze_epochs": args.freeze_epochs,
+        "samples_per_epoch": args.samples_per_epoch,
+        "bg_ratio": args.bg_ratio,
+        "sqrt_power": args.sqrt_power,
+        "logit_adj_tau": args.logit_adj_tau,
+        "label_smoothing": args.label_smoothing,
+        "dropout": args.dropout,
+    }
+
+    best_metric = -1.0
+    optimizer = None
+    ddp_model = None
+    phase_steps = 0
+    phase_step = 0
+    phase_warmup = 0
+
+    for epoch in range(1, args.epochs + 1):
+        in_freeze = epoch <= args.freeze_epochs
+        if epoch == 1 or epoch == args.freeze_epochs + 1:
+            model.set_backbone_trainable(not in_freeze)
+            if is_ddp:
+                ddp_model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
+            else:
+                ddp_model = model
+            optimizer = build_optimizer(
+                model,
+                backbone_lr=0.0 if in_freeze else args.backbone_lr,
+                head_lr=args.freeze_head_lr if in_freeze else args.head_lr,
+                weight_decay=args.weight_decay,
+            )
+            rem_epochs = args.freeze_epochs if in_freeze else max(args.epochs - args.freeze_epochs, 1)
+            steps_per_ep = max(args.samples_per_epoch // (args.batch_per_gpu * world_size), 1)
+            phase_steps = rem_epochs * steps_per_ep
+            phase_warmup = max(int(steps_per_ep * (0.3 if in_freeze else 0.5)), 1)
+            phase_step = 0
+            if leader:
+                tag = "PHASE-1 (FROZEN BACKBONE)" if in_freeze else "PHASE-2 (FULL FINE-TUNE)"
+                print(f"=== Entering {tag} at Epoch {epoch}/{args.epochs} ===", flush=True)
+
+        full_indices = sample_balanced_epoch_indices(
+            pos_items,
+            neg_items,
+            samples_per_epoch=args.samples_per_epoch,
+            bg_ratio=args.bg_ratio,
+            sqrt_power=args.sqrt_power,
+            seed=args.seed,
+            epoch=epoch,
+        )
+        # Deterministic rank sharding
+        shard_indices = full_indices[rank::world_size]
+        ds = Stage2CropTrainDataset(
+            pos_items,
+            neg_items,
+            shard_indices,
+            out_size=args.imgsz,
+            context_margin=args.context_margin,
+            jitter=0.10,
+            camera_trap_aug=(epoch <= args.epochs - 2),
+            random_erasing_prob=0.15 if epoch <= args.epochs - 2 else 0.0,
+            seed=args.seed + epoch * 9973 + rank * 37,
+        )
+        loader = DataLoader(
+            ds,
+            batch_size=args.batch_per_gpu,
+            shuffle=False,
+            num_workers=args.workers,
+            pin_memory=(device.type == "cuda"),
+            drop_last=True,
+            persistent_workers=False,
+        )
+
+        ddp_model.train()
+        ep_t0 = time.time()
+        loss_sums = defaultdict(float)
+        n_steps = 0
+
+        for step_idx, (imgs, metas, t_sp, t_g, t_a) in enumerate(loader):
+            set_cosine_lr(optimizer, phase_step, phase_steps, phase_warmup)
+            phase_step += 1
+
+            imgs = imgs.to(device, non_blocking=True)
+            metas = metas.to(device, non_blocking=True)
+            t_sp = t_sp.to(device, non_blocking=True)
+            t_g = t_g.to(device, non_blocking=True)
+            t_a = t_a.to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                preds = ddp_model(imgs, metas)
+                loss, m_dict = criterion(preds, t_sp, t_g, t_a)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            update_ema(ema_model, model, decay=0.98 if in_freeze else args.ema_decay)
+            for k, v in m_dict.items():
+                loss_sums[k] += v
+            n_steps += 1
+
+            if leader and ((step_idx + 1) % 100 == 0 or step_idx + 1 == len(loader)):
+                elapsed = time.time() - ep_t0
+                rate = (n_steps * args.batch_per_gpu * world_size) / max(elapsed, 1e-3)
+                lrs = "/".join(f"{g['lr']:.1e}" for g in optimizer.param_groups[:2])
+                print(
+                    f"[S2 Ep{epoch:02d}/{args.epochs}] step {step_idx+1}/{len(loader)} | "
+                    f"tot={loss_sums['loss_total']/n_steps:.4f} sp={loss_sums['loss_sp']/n_steps:.4f} "
+                    f"g={loss_sums['loss_g']/n_steps:.4f} a={loss_sums['loss_a']/n_steps:.4f} | "
+                    f"lr={lrs} | speed={rate:.0f} crops/s",
+                    flush=True,
+                )
+
+        if is_ddp:
+            dist.barrier()
+
+        # Archive Cascade evaluation on rank 0
+        should_eval = archive_records is not None and (
+            epoch == args.epochs or epoch == args.freeze_epochs or (epoch % args.eval_interval == 0)
+        )
+        if leader:
+            ckpt_payload = {
+                "epoch": epoch,
+                "config": config_payload,
+                "model_state_dict": model.state_dict(),
+                "ema_state_dict": ema_model.state_dict(),
+            }
+            torch.save(ckpt_payload, args.out / "last_stage2.pt")
+
+            if should_eval:
+                ev_t0 = time.time()
+                s2_preds = infer_stage2_on_proposals(
+                    ema_model,
+                    archive_records,
+                    out_size=args.imgsz,
+                    context_margin=args.context_margin,
+                    batch_size=128,
+                    workers=args.workers,
+                    device=device,
+                )
+                # Evaluate both pure Stage-2 (beta=0.0) and fused (beta=0.25)
+                res_pure = evaluate_cascade_records(
+                    archive_records, s2_preds, schema=schema, train_class_counts=train_class_counts, alpha=0.5, beta=0.0
+                )
+                res_fused = evaluate_cascade_records(
+                    archive_records, s2_preds, schema=schema, train_class_counts=train_class_counts, alpha=0.5, beta=0.25
+                )
+                score = max(res_pure["exact_1283"]["mAP50-95"], res_fused["exact_1283"]["mAP50-95"])
+                is_best = score > best_metric
+                if is_best:
+                    best_metric = score
+                    torch.save(ckpt_payload, args.out / "best_stage2.pt")
+
+                tag = " ★ NEW BEST" if is_best else ""
+                for label, r in (("Pure-S2", res_pure), ("Fused-S1+S2", res_fused)):
+                    ex, sp, at = r["exact_1283"], r["species_431"], r["attributes_at_025"]
+                    bk = ex["buckets"]
+                    print(
+                        f"  [VAL S2 Ep{epoch:02d} {label}] Exact: mAP50={ex['mAP50']:.4f} mAP95={ex['mAP50-95']:.4f} "
+                        f"wAP50={ex['wAP50']:.4f} | Species: sp50={sp['mAP50']:.4f} sp95={sp['mAP50-95']:.4f} "
+                        f"sp_w50={sp['wAP50']:.4f} | Attr: G={at['gender_acc']} A={at['age_acc']} | "
+                        f"m10={bk['main_ge10']['mAP50-95']:.4f} rare={bk['rare_10_19']['mAP50-95']:.4f} "
+                        f"tail={bk['tail_lt10']['mAP50-95']:.4f}{tag if label=='Fused-S1+S2' else ''} ({time.time()-ev_t0:.0f}s)",
+                        flush=True,
+                    )
+                with (args.out / "metrics.jsonl").open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps({"epoch": epoch, "pure": res_pure, "fused": res_fused}, ensure_ascii=False) + "\n")
+        if is_ddp:
+            dist.barrier()
+
+    if is_ddp:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

@@ -316,7 +316,9 @@ class TestTrainingPolicyAndMetrics(unittest.TestCase):
             "watermark_mask": True,
             "watermark_mask_prob": 0.35,
             "watermark_margin": 0.08,
-            "legacy_eval_interval": 5,
+            "attr_dropout": 0.1,
+            "attr_label_smoothing": 0.05,
+            "legacy_eval_interval": 15,
             "deterministic": False,
         }
         resolved = strategy_training_options(cfg, "B")
@@ -325,11 +327,17 @@ class TestTrainingPolicyAndMetrics(unittest.TestCase):
         self.assertTrue(resolved["watermark_mask"])
         self.assertAlmostEqual(resolved["watermark_mask_prob"], 0.35)
         self.assertAlmostEqual(resolved["watermark_margin"], 0.08)
+        self.assertAlmostEqual(resolved["attr_dropout"], 0.1)
+        self.assertAlmostEqual(resolved["attr_label_smoothing"], 0.05)
         self.assertTrue(resolved["close_camera_trap_on_close_mosaic"])
 
         bad = dict(cfg, imgsz=650)
         with self.assertRaises(ValueError):
             strategy_training_options(bad, "B")
+        with self.assertRaises(ValueError):
+            strategy_training_options(dict(cfg, attr_dropout=0.9), "B")
+        with self.assertRaises(ValueError):
+            strategy_training_options(dict(cfg, attr_label_smoothing=0.6), "B")
 
     def test_bucket_metrics_computation(self):
         # 4 classes spanning tail<10 (id=1), rare_10_19 (id=2), common (id=3), frequent (id=4)
@@ -924,7 +932,7 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
                     y2 = y2[0] if isinstance(y2, tuple) else y2
                 self.assertTrue(torch.allclose(y_pre, y2, atol=1e-5))
 
-                # V5 warm-start test: load V4 AttrDetect head into a fresh DetectionModel with bit-exact weights
+                # V5 warm-start & V5.1 regularization test (dropout + label smoothing preserve state_dict)
                 if film_v4:
                     fresh = DetectionModel(cfg="yolo11n.yaml", nc=6, verbose=False)
                     fresh.load(loaded)  # loads backbone + neck, skips AttrDetect head
@@ -932,14 +940,25 @@ class TestAttrHeadV2AndV3(unittest.TestCase):
                         fresh, registry, {"0": 100, "1": 10, "2": 5, "3": 4, "4": 1, "5": 50},
                         total_train_images=170, seed=99,
                         use_film=True, film_v4=True, c_attr=c_attr, sp_emb_dim=64, free_bias=True,
-                        age_balance_power=0.25, source_head=loaded.model[-1],
+                        age_balance_power=0.25, attr_dropout=0.1, attr_label_smoothing=0.05,
+                        source_head=loaded.model[-1],
                     )
                     self.assertTrue(ws_info["warm_started"])
+                    self.assertAlmostEqual(ws_info["attr_dropout"], 0.1)
+                    self.assertAlmostEqual(ws_info["attr_label_smoothing"], 0.05)
                     fresh.eval()
                     with torch.no_grad():
                         y_ws = fresh(x)
                         y_ws = y_ws[0] if isinstance(y_ws, tuple) else y_ws
                     self.assertTrue(torch.allclose(y_pre, y_ws, atol=1e-5))
+                    # Verify regularized loss & dropout run cleanly in train mode
+                    fresh.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5)
+                    fresh.train()
+                    crit_reg = fresh.init_criterion()
+                    self.assertAlmostEqual(crit_reg.attr_label_smoothing, 0.05)
+                    loss_reg, _ = crit_reg(fresh(x), batch)
+                    self.assertTrue(torch.isfinite(loss_reg.sum()))
+                    loss_reg.sum().backward()
 
 
 if __name__ == "__main__":
