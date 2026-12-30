@@ -609,7 +609,7 @@ def parse_args() -> argparse.Namespace:
     tr.add_argument("--nbs", type=int, default=128)
     tr.add_argument("--workers", type=int, default=2)
     tr.add_argument("--device", default="0")
-    tr.add_argument("--lr0", type=float, default=1e-3)
+    tr.add_argument("--lr0", type=float, default=4e-4)
     tr.add_argument("--lrf", type=float, default=0.01)
     tr.add_argument("--weight-decay", type=float, default=0.01)
     tr.add_argument("--warmup-epochs", type=float, default=3.0)
