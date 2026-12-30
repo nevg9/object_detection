@@ -466,18 +466,39 @@ def cmd_mine_stage2_crops(args: argparse.Namespace) -> None:
     rng = np.random.default_rng(42)
 
     all_train = _load_image_list(ds_dir / "train.txt")
-    # Deduplicate (human lines are repeated) and separate animal/empty images (exclude human_action from BG mining!)
+    # Prioritize 100% pure empty images first (no_target + frozen empty), then sample animal images.
+    # On animal images, cap mined BG box conf at <= bg_animal_max_conf (default 0.65) so an unlabelled
+    # second real animal in the background is never mis-taught as `bg`.
     seen: set[str] = set()
-    mine_bg_imgs: list[Path] = []
+    empty_bg_imgs: list[Path] = []
+    animal_bg_imgs: list[Path] = []
     for p in all_train:
         s = str(p)
         if s in seen or "human_action" in s:
             continue
         seen.add(s)
-        mine_bg_imgs.append(p)
-    if args.max_bg_scan_images > 0 and len(mine_bg_imgs) > args.max_bg_scan_images:
-        idx = rng.choice(len(mine_bg_imgs), size=int(args.max_bg_scan_images), replace=False)
-        mine_bg_imgs = [mine_bg_imgs[int(i)] for i in sorted(idx)]
+        if "no_target" in s:
+            empty_bg_imgs.append(p)
+        else:
+            animal_bg_imgs.append(p)
+
+    # Scan all available no_target empty images (up to max_bg_scan_images), fill remaining budget with animal images
+    mine_bg_imgs: list[Path] = []
+    if args.max_bg_scan_images > 0:
+        if len(empty_bg_imgs) > args.max_bg_scan_images:
+            idx = rng.choice(len(empty_bg_imgs), size=int(args.max_bg_scan_images), replace=False)
+            mine_bg_imgs.extend(empty_bg_imgs[int(i)] for i in sorted(idx))
+        else:
+            mine_bg_imgs.extend(empty_bg_imgs)
+            rem = int(args.max_bg_scan_images) - len(mine_bg_imgs)
+            if rem > 0 and animal_bg_imgs:
+                if len(animal_bg_imgs) > rem:
+                    idx = rng.choice(len(animal_bg_imgs), size=rem, replace=False)
+                    mine_bg_imgs.extend(animal_bg_imgs[int(i)] for i in sorted(idx))
+                else:
+                    mine_bg_imgs.extend(animal_bg_imgs)
+    else:
+        mine_bg_imgs = empty_bg_imgs + animal_bg_imgs
 
     bg_pred_rows = _predict_list_sharded(
         model, mine_bg_imgs, imgsz=args.imgsz, conf=float(args.bg_conf), iou=0.65, max_det=20,
@@ -488,15 +509,20 @@ def cmd_mine_stage2_crops(args: argparse.Namespace) -> None:
     for r in bg_pred_rows:
         if not r["preds"]:
             continue
+        has_gt = len(r["gts"]) > 0
         p_arr = np.array([p["xyxy"] for p in r["preds"]], dtype=np.float32)
-        if r["gts"]:
+        if has_gt:
             g_arr = np.array([g["xyxy"] for g in r["gts"]], dtype=np.float32)
             max_ious = box_iou_matrix(p_arr, g_arr).max(axis=1)
         else:
             max_ious = np.zeros(len(p_arr), dtype=np.float32)
-        hard_negs = [p for p, iou_v in zip(r["preds"], max_ious) if float(iou_v) < float(args.bg_max_iou)]
+        hard_negs = [
+            {**p, "from_empty": (not has_gt)}
+            for p, iou_v in zip(r["preds"], max_ious)
+            if float(iou_v) < float(args.bg_max_iou)
+            and ((not has_gt) or float(p["conf"]) <= float(args.bg_animal_max_conf))
+        ]
         if hard_negs:
-            # Resolve symlink back to real frozen image path for portability
             real_img = str(Path(r["image"]).resolve())
             local_bg.append({
                 "image": real_img,
@@ -507,18 +533,20 @@ def cmd_mine_stage2_crops(args: argparse.Namespace) -> None:
 
     merged_bg = _gather_rows(local_bg, out_dir / "_tmp_mine_bg", rank, world_size)
 
-    # 2. Build person crops from Bucket A auto-labeled human_action/train + Stage-1 predicted person/misclassified boxes
+    # 2. Build person crops from Bucket A auto-labeled human_action/train
     if rank == 0:
-        # Cap hard BG boxes to top max_bg_boxes sorted by confidence
+        # Sort: prioritize pure-empty FPs first (sorted by conf desc), then animal-image FPs
         flat_bg = []
         for row in merged_bg:
             for hn in row["hard_negatives"]:
-                flat_bg.append((float(hn["conf"]), row["image"], row["w"], row["h"], hn))
-        flat_bg.sort(key=lambda x: x[0], reverse=True)
+                flat_bg.append((1 if hn.get("from_empty") else 0, float(hn["conf"]), row["image"], row["w"], row["h"], hn))
+        flat_bg.sort(key=lambda x: (x[0], x[1]), reverse=True)
         if args.max_bg_boxes > 0:
             flat_bg = flat_bg[: int(args.max_bg_boxes)]
         grouped: dict[str, dict[str, Any]] = {}
-        for _, img, w, h, hn in flat_bg:
+        n_from_empty = 0
+        for is_emp, _, img, w, h, hn in flat_bg:
+            n_from_empty += is_emp
             entry = grouped.setdefault(img, {"image": img, "w": w, "h": h, "hard_negatives": []})
             entry["hard_negatives"].append(hn)
         bg_out = out_dir / "stage2_hard_bg.jsonl.gz"
@@ -544,6 +572,8 @@ def cmd_mine_stage2_crops(args: argparse.Namespace) -> None:
         summary = {
             "bg_images": len(grouped),
             "bg_boxes": len(flat_bg),
+            "bg_boxes_from_empty": int(n_from_empty),
+            "bg_boxes_from_animal_img": int(len(flat_bg) - n_from_empty),
             "bg_out": str(bg_out),
             "person_images": len(person_rows),
             "person_boxes": sum(len(r["person_boxes"]) for r in person_rows),
@@ -608,6 +638,7 @@ def parse_args() -> argparse.Namespace:
     mn.add_argument("--batch-size", type=int, default=24)
     mn.add_argument("--bg-conf", type=float, default=0.05)
     mn.add_argument("--bg-max-iou", type=float, default=0.15)
+    mn.add_argument("--bg-animal-max-conf", type=float, default=0.65)
     mn.add_argument("--max-bg-scan-images", type=int, default=150000)
     mn.add_argument("--max-bg-boxes", type=int, default=80000)
     mn.add_argument("--out-dir", required=True)
