@@ -205,8 +205,12 @@ class Stage2CascadeClassifier(nn.Module):
         self.age_dir_weights.copy_(torch.tensor(age_dir_weights, dtype=torch.float32))
 
     def set_backbone_trainable(self, trainable: bool) -> None:
-        for p in self.backbone.parameters():
-            p.requires_grad = bool(trainable)
+        for name, p in self.backbone.named_parameters():
+            # DINOv2 pretraining mask_token is unused during standard supervised forward (DDP safe).
+            if "mask_token" in name:
+                p.requires_grad = False
+            else:
+                p.requires_grad = bool(trainable)
 
     def forward(self, images: torch.Tensor, meta: torch.Tensor) -> dict[str, torch.Tensor]:
         vis = self.backbone(images)

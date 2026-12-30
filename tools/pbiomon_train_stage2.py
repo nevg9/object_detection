@@ -333,6 +333,7 @@ def main():
     parser.add_argument("--dropout", type=float, default=0.15)
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--eval-interval", type=int, default=2)
+    parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -392,9 +393,18 @@ def main():
             dropout=args.dropout,
         )
     model.set_priors(sp_counts, age_weights)
+    if args.resume_from is not None and args.resume_from.is_file():
+        r_ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
+        model.load_state_dict(r_ckpt["model_state_dict"], strict=True)
+        if leader:
+            print(f"[stage2] Loaded warm-start weights from {args.resume_from} (ep={r_ckpt.get('epoch')})", flush=True)
     model.to(device)
 
     ema_model = copy.deepcopy(model).eval()
+    if args.resume_from is not None and args.resume_from.is_file():
+        r_ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
+        if "ema_state_dict" in r_ckpt:
+            ema_model.load_state_dict(r_ckpt["ema_state_dict"], strict=True)
     for p in ema_model.parameters():
         p.requires_grad_(False)
 
