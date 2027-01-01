@@ -244,13 +244,27 @@ def _predict_list_sharded(
     read_gts: bool = True,
     tag: str = "eval",
 ) -> list[dict[str, Any]]:
+    import cv2
+    from PIL import ImageFile
+
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
     shard = img_paths[rank::world_size]
     rows: list[dict[str, Any]] = []
     t0 = time.time()
     for start in range(0, len(shard), batch_size):
         chunk = shard[start : start + batch_size]
+        valid_paths: list[Path] = []
+        valid_bgrs: list[np.ndarray] = []
+        for p in chunk:
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                continue
+            valid_paths.append(p)
+            valid_bgrs.append(bgr)
+        if not valid_paths:
+            continue
         results = model.predict(
-            source=[str(p) for p in chunk],
+            source=valid_bgrs,
             imgsz=imgsz,
             conf=conf,
             iou=iou,
@@ -259,7 +273,7 @@ def _predict_list_sharded(
             device=device,
             verbose=False,
         )
-        for img_path, res in zip(chunk, results):
+        for img_path, res in zip(valid_paths, results):
             oh, ow = int(res.orig_shape[0]), int(res.orig_shape[1])
             preds = []
             if res.boxes is not None and len(res.boxes) > 0:

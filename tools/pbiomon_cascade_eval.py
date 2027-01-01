@@ -135,8 +135,10 @@ def extract_stage1_proposals(
     world_size: int = 1,
 ) -> Path:
     """Run Stage-1 YOLO detector on an image list and save compact proposal records (JSONL.GZ)."""
+    from PIL import ImageFile
     from ultralytics import YOLO
 
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
     pbiomon_attr_head.install_attr_criterion_hook()
     schema = build_attribute_schema(registry)
     cls_to_sp = schema["cls_to_sp"]
@@ -162,8 +164,18 @@ def extract_stage1_proposals(
 
     for start in range(0, len(shard), batch_size):
         chunk = shard[start : start + batch_size]
+        valid_paths: list[Path] = []
+        valid_bgrs: list[np.ndarray] = []
+        for p in chunk:
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                continue
+            valid_paths.append(p)
+            valid_bgrs.append(bgr)
+        if not valid_paths:
+            continue
         results = model.predict(
-            source=[str(p) for p in chunk],
+            source=valid_bgrs,
             imgsz=imgsz,
             conf=conf,
             iou=nms_iou,
@@ -173,7 +185,7 @@ def extract_stage1_proposals(
             device=device,
             verbose=False,
         )
-        for img_path, res in zip(chunk, results):
+        for img_path, res in zip(valid_paths, results):
             orig_h, orig_w = int(res.orig_shape[0]), int(res.orig_shape[1])
             boxes_obj = res.boxes
             proposals = []
@@ -332,7 +344,8 @@ def infer_stage2_on_proposals(
         metas = metas.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp):
             out = model.predict_probs(imgs, metas, temp=temp)
-        p_bg = out["p_bg"].cpu().numpy()
+        p_non_animal = out["p_bg"] + out.get("p_person", 0.0)
+        p_bg = p_non_animal.clamp(0.0, 1.0).cpu().numpy()
         p_sp = out["p_species"].cpu().numpy()
         p_g = out["p_gender"].cpu().numpy()
         p_a = out["p_age"].cpu().numpy()
@@ -400,7 +413,7 @@ def evaluate_cascade_records(
             use_s2 = (
                 stage2_preds is not None
                 and (img_idx, prop_idx) in stage2_preds
-                and should_route_to_stage2(det_conf, det_conf, gate_conf=gate_conf)
+                and (s1_sp < 0 or should_route_to_stage2(det_conf, det_conf, gate_conf=gate_conf))
             )
             if use_s2:
                 routed_props += 1
@@ -624,6 +637,8 @@ def main():
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         device = str(local_rank) if torch.cuda.is_available() else "cpu"
         if world_size > 1:
+            if torch.cuda.is_available():
+                torch.cuda.set_device(local_rank)
             torch.distributed.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
         extract_stage1_proposals(
             args.weights,
@@ -658,17 +673,31 @@ def main():
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
         report: dict[str, Any] = {}
-        report["stage1_only"] = evaluate_cascade_records(
-            records, None, schema=schema, train_class_counts=train_counts
+        has_s1_species = any(
+            int(p.get("sp_id", -1)) >= 0
+            for r in records
+            for p in (r.get("proposals") or [])
         )
-        print(
-            f"[Stage-1 Only] Exact mAP50={report['stage1_only']['exact_1283']['mAP50']:.4f} "
-            f"mAP95={report['stage1_only']['exact_1283']['mAP50-95']:.4f} "
-            f"sp_mAP50={report['stage1_only']['species_431']['mAP50']:.4f} "
-            f"G={report['stage1_only']['attributes_at_025']['gender_acc']} "
-            f"A={report['stage1_only']['attributes_at_025']['age_acc']}",
-            flush=True,
-        )
+        if has_s1_species:
+            report["stage1_only"] = evaluate_cascade_records(
+                records, None, schema=schema, train_class_counts=train_counts
+            )
+            print(
+                f"[Stage-1 Only] Exact mAP50={report['stage1_only']['exact_1283']['mAP50']:.4f} "
+                f"mAP95={report['stage1_only']['exact_1283']['mAP50-95']:.4f} "
+                f"sp_mAP50={report['stage1_only']['species_431']['mAP50']:.4f} "
+                f"G={report['stage1_only']['attributes_at_025']['gender_acc']} "
+                f"A={report['stage1_only']['attributes_at_025']['age_acc']}",
+                flush=True,
+            )
+        else:
+            n_props = sum(len(r.get("proposals") or []) for r in records)
+            report["stage1_only"] = {"class_agnostic_stage1": True, "images": len(records), "total_proposals": n_props}
+            print(
+                f"[Stage-1 Only] Class-agnostic 2-class Stage-1 ({len(records)} imgs, {n_props} proposals); "
+                f"skipping 1283-class Stage-1-only baseline.",
+                flush=True,
+            )
 
         if args.stage2_ckpt is not None:
             ckpt = torch.load(args.stage2_ckpt, map_location="cpu", weights_only=False)
@@ -698,8 +727,9 @@ def main():
             )
             if args.grid_search:
                 grid = []
+                beta_grid = (0.0, 0.2, 0.35) if has_s1_species else (0.0,)
                 for alpha in (0.3, 0.5, 0.7):
-                    for beta in (0.0, 0.2, 0.35):
+                    for beta in beta_grid:
                         res = evaluate_cascade_records(
                             records, s2_preds, schema=schema, train_class_counts=train_counts, alpha=alpha, beta=beta
                         )
@@ -715,25 +745,26 @@ def main():
                 report["best_cascade"] = best
                 report["grid"] = grid
 
-                gating = []
-                for g_thr in (0.60, 0.75, 0.85, 0.90):
-                    gres = evaluate_cascade_records(
-                        records,
-                        s2_preds,
-                        schema=schema,
-                        train_class_counts=train_counts,
-                        alpha=best["alpha"],
-                        beta=best["beta"],
-                        gate_conf=g_thr,
-                    )
-                    gating.append(gres)
-                    print(
-                        f"[Gate<{g_thr:.2f} routed={gres['routed_fraction']*100:.1f}%] "
-                        f"Exact mAP50={gres['exact_1283']['mAP50']:.4f} mAP95={gres['exact_1283']['mAP50-95']:.4f} "
-                        f"sp_mAP50={gres['species_431']['mAP50']:.4f}",
-                        flush=True,
-                    )
-                report["gating_sweep"] = gating
+                if has_s1_species:
+                    gating = []
+                    for g_thr in (0.60, 0.75, 0.85, 0.90):
+                        gres = evaluate_cascade_records(
+                            records,
+                            s2_preds,
+                            schema=schema,
+                            train_class_counts=train_counts,
+                            alpha=best["alpha"],
+                            beta=best["beta"],
+                            gate_conf=g_thr,
+                        )
+                        gating.append(gres)
+                        print(
+                            f"[Gate<{g_thr:.2f} routed={gres['routed_fraction']*100:.1f}%] "
+                            f"Exact mAP50={gres['exact_1283']['mAP50']:.4f} mAP95={gres['exact_1283']['mAP50-95']:.4f} "
+                            f"sp_mAP50={gres['species_431']['mAP50']:.4f}",
+                            flush=True,
+                        )
+                    report["gating_sweep"] = gating
             else:
                 report["cascade"] = evaluate_cascade_records(
                     records,

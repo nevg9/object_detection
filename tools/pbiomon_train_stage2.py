@@ -482,15 +482,28 @@ def main():
 
     archive_records = read_jsonl_gz(args.archive_proposals) if (leader and args.archive_proposals and args.archive_proposals.is_file()) else None
     if leader and archive_records is not None:
-        s1_base = evaluate_cascade_records(archive_records, None, schema=schema, train_class_counts=train_class_counts)
-        print(
-            f"[Stage-1 Archive Baseline] Exact mAP50={s1_base['exact_1283']['mAP50']:.4f} "
-            f"mAP95={s1_base['exact_1283']['mAP50-95']:.4f} wAP50={s1_base['exact_1283']['wAP50']:.4f} "
-            f"sp_mAP50={s1_base['species_431']['mAP50']:.4f} "
-            f"G={s1_base['attributes_at_025']['gender_acc']} A={s1_base['attributes_at_025']['age_acc']}",
-            flush=True,
+        has_s1_species = any(
+            int(p.get("sp_id", -1)) >= 0
+            for r in archive_records
+            for p in (r.get("proposals") or [])
         )
-        (args.out / "stage1-baseline.json").write_text(json.dumps(s1_base, indent=2) + "\n", encoding="utf-8")
+        if has_s1_species:
+            s1_base = evaluate_cascade_records(archive_records, None, schema=schema, train_class_counts=train_class_counts)
+            print(
+                f"[Stage-1 Archive Baseline] Exact mAP50={s1_base['exact_1283']['mAP50']:.4f} "
+                f"mAP95={s1_base['exact_1283']['mAP50-95']:.4f} wAP50={s1_base['exact_1283']['wAP50']:.4f} "
+                f"sp_mAP50={s1_base['species_431']['mAP50']:.4f} "
+                f"G={s1_base['attributes_at_025']['gender_acc']} A={s1_base['attributes_at_025']['age_acc']}",
+                flush=True,
+            )
+            (args.out / "stage1-baseline.json").write_text(json.dumps(s1_base, indent=2) + "\n", encoding="utf-8")
+        else:
+            n_props = sum(len(r.get("proposals") or []) for r in archive_records)
+            print(
+                f"[Stage-1 Archive Proposals] Class-agnostic 2-class Stage-1 ({len(archive_records)} imgs, "
+                f"{n_props} proposals); skipping 1283-class S1 baseline.",
+                flush=True,
+            )
 
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
     config_payload = {
