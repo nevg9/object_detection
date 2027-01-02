@@ -1,11 +1,14 @@
 """Check source-specific anti-inversion even when pooled classes are abundant."""
 
+import gzip
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from pbiomon_repack_canonical_dataset import _ConnectedGroups
+from pbiomon_repack_canonical_dataset import _ConnectedGroups, _stage2_plans
 from pbiomon_source_split import Capture, choose_source_groups, split_counts
 
 VIDEO = "archive_video"
@@ -22,6 +25,43 @@ def capture(n, label, origin=VIDEO):
 
 
 class TestSourceSplit(unittest.TestCase):
+    def test_distinct_inner_and_transfer_assignments_keep_detector_training_out_of_test(self):
+        graph = _ConnectedGroups({"blocked"})
+        original = {}
+        for i in range(200):
+            origin = VIDEO if i < 100 else "legacy"
+            group = graph.add_frame({"origin": origin, "group_id": str(i),
+                                     "original_sha256": "blocked" if i == 100 else str(i)},
+                                    [DEER, DEER] if i < 80 else [GORAL])
+            original[group] = "test" if i < 80 else "train"
+        # A second node from the same video must stay with its parent.
+        node = graph.add_frame({"origin": VIDEO, "group_id": "linked", "original_sha256": "0"}, [DEER])
+        original[node] = "test"
+        groups, locked = graph.connected()
+        prior = {graph.root(n) for n, split in original.items() if split == "test"}
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            plan = _stage2_plans(stage, groups, locked, prior, graph, original, 0.2)
+            with gzip.open(stage / "groups.jsonl.gz", "rt") as stream:
+                assignments = [json.loads(line) for line in stream]
+            counts = json.loads((stage / "inner-counts.json").read_bytes())
+        self.assertTrue(all("validation" in r["boxes"] and "test" not in r["boxes"] for r in counts))
+        self.assertEqual(plan["inner"]["image_transitions"]["test_to_test"], 81)
+        self.assertGreater(plan["inner"]["boxes"]["validation"], 0)
+        self.assertEqual(plan["inner"]["boxes"]["test"], 161)
+        self.assertGreater(plan["transfer"]["image_transitions"]["test_to_train"], 0)
+        self.assertGreater(plan["transfer"]["boxes"]["test"], 0)
+        self.assertEqual(sum(plan["transfer"]["boxes"].values()), 281)
+        seen = {}
+        for row in assignments:
+            pair = (row["inner"], row["transfer"])
+            self.assertEqual(seen.setdefault(tuple(row["connected_group"]), pair), pair)
+            self.assertEqual(row["inner"] == "test", row["original"] == "test")
+            if row["original"] == "train":
+                self.assertEqual(row["transfer"], "train")
+            if row["blocked"]:
+                self.assertEqual(pair, ("train", "train"))
+
     def test_pooled_photo_support_does_not_empty_either_video_training_slice(self):
         groups = {f"photo-{i}": capture(10, [DEER, GORAL][i % 2], PHOTO) for i in range(500)}
         for name, label, n, boxes in (("鹿", DEER, 49, 533), ("斑羚", GORAL, 18, 135)):

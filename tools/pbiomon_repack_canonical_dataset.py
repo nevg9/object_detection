@@ -17,7 +17,7 @@ import tempfile
 from pbiomon_classes import load_registry
 from pbiomon_legacy_partitions import emit, records
 from pbiomon_small_class_split import DEFAULT_MAX_TEST_RATIO
-from pbiomon_source_split import Capture, choose_source_groups, split_counts
+from pbiomon_source_split import ALL, UNITS, Capture, choose_source_groups, split_counts
 from pbiomon_species_canonical import (
     DEFAULT_CANONICAL_CONFIG,
     build_canonical_registry,
@@ -96,6 +96,52 @@ def _parse_yolo_label(path: Path, expected_sha=None):
     return rows
 
 
+def _stage2_plans(stage, groups, blocked, prior, graph, original, max_test_ratio):
+    """Two mutually exclusive experiments. Neither can introduce old train into the joint test."""
+    training = {k: g for k, g in groups.items() if k not in prior}
+    validation, inner_report, inner_rows = choose_source_groups(
+        training, blocked, max_test_ratio=max_test_ratio)
+    retained, transfer_report, transfer_rows = choose_source_groups(
+        groups, set(training), max_test_ratio=max_test_ratio)
+    if not retained <= prior or validation & (prior | blocked):
+        raise ValueError("Stage-2 split includes an exposed group")
+
+    # These two columns are independent assignment plans. Keep the original
+    # test out of inner validation, even if a group could help a rare class.
+    transitions = {name: Counter() for name in ("inner", "transfer")}
+    boxes = {name: Counter() for name in transitions}
+    with gzip.open(stage / "groups.jsonl.gz", "wt", encoding="utf-8") as stream:
+        for node, before in sorted(original.items()):
+            parent = graph.root(node)
+            inner = "validation" if parent in validation else before
+            transfer = "test" if parent in retained else "train"
+            capture = graph.captures[node]
+            n_boxes = sum(n for key, n in capture.boxes.items() if key[0] == ALL)
+            for name, after in (("inner", inner), ("transfer", transfer)):
+                transitions[name][f"{before}_to_{after}"] += sum(capture.origins.values())
+                boxes[name][after] += n_boxes
+            emit(stream, {"node": node, "connected_group": parent, "original": before,
+                          "inner": inner, "transfer": transfer, "blocked": parent in blocked})
+
+    for row in inner_rows:
+        for unit in UNITS:
+            row[unit]["validation"] = row[unit].pop("test")
+    write_json(stage / "inner-counts.json", inner_rows)
+    write_json(stage / "transfer-counts.json", transfer_rows)
+    inner_report.pop("class_counts")
+    transfer_report.pop("class_counts")
+    return {
+        "purpose": "stage2_alternative_plans",
+        "inner": {"image_transitions": transitions["inner"], "boxes": boxes["inner"],
+                  "validation_report": {k.replace("test", "validation"): v for k, v in inner_report.items()},
+                  "requires_fresh_classifier": True},
+        "transfer": {"image_transitions": transitions["transfer"], "boxes": boxes["transfer"],
+                     "split_report": transfer_report, "comparable_to_original_test": False},
+        "files": {name: checksum(stage / name) for name in
+                  ("inner-counts.json", "transfer-counts.json", "groups.jsonl.gz")},
+    }
+
+
 def plan_split(args, stage: Path):
     """Replay a canonical freeze without copying media or writing training lists."""
     root = args.source_frozen.resolve()
@@ -121,6 +167,17 @@ def plan_split(args, stage: Path):
     prior = {graph.root(node) for node, split in original.items() if split == "test"}
     if prior & blocked or any(graph.root(n) in prior for n, split in original.items() if split == "train"):
         raise ValueError("The source test split includes blocked or linked training captures")
+    if getattr(args, "stage2_plans", False):
+        plan = _stage2_plans(stage, groups, blocked, prior, graph, original, args.max_test_ratio)
+        for key in ("inner", "transfer"):
+            for split, size in receipt["split_sizes"].items():
+                transitions = plan[key]["image_transitions"]
+                if sum(n for k, n in transitions.items() if k.startswith(f"{split}_to_")) != size:
+                    raise ValueError("Stage-2 assignments disagree with frozen split sizes")
+        plan.update(status="plan_only", source_receipt_sha256=checksum(root / "receipt.json"),
+                    legacy_regression_sha256=checksum(args.legacy_regression) if args.legacy_regression else None)
+        write_json(stage / "plan.json", plan)
+        return plan
     selected, report, rows = choose_source_groups(groups, blocked, max_test_ratio=args.max_test_ratio)
     moved = Counter()
     with gzip.open(stage / "groups.jsonl.gz", "wt", encoding="utf-8") as stream:
@@ -461,12 +518,16 @@ def main():
     parser.add_argument("--legacy-registry", type=Path)
     parser.add_argument("--plan-only", action="store_true",
                         help="Audit an already canonical freeze and write only a candidate group assignment")
+    parser.add_argument("--stage2-plans", action="store_true",
+                        help="Plan an internal validation set and a separate detector-safe transfer split")
     parser.add_argument("--canonical-config", type=Path, default=DEFAULT_CANONICAL_CONFIG)
     parser.add_argument("--legacy-regression", type=Path,
                         help="Optional legacy-regression-confirmed.jsonl to lock those samples in train")
     parser.add_argument("--max-test-ratio", type=float, default=DEFAULT_MAX_TEST_RATIO)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.stage2_plans and not args.plan_only:
+        parser.error("--stage2-plans requires --plan-only")
     if not args.plan_only and args.legacy_registry is None:
         parser.error("--legacy-registry is required when materializing a new freeze")
     os.umask(0o077)

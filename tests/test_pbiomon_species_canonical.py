@@ -223,6 +223,16 @@ class CanonicalSpeciesRulesTests(unittest.TestCase):
             self.assertEqual(plan["files"]["candidate-counts.json"],
                              receipt["files"]["metadata/source-split-summary.json"])
             self.assertFalse((plan_dir / "train.txt").exists())
+            alternatives = root / "alternatives"
+            alternatives.mkdir()
+            args.stage2_plans = True
+            plans = plan_split(args, alternatives)
+            self.assertEqual(plans["status"], "plan_only")
+            self.assertEqual(plans["inner"]["image_transitions"]["test_to_test"], 3)
+            self.assertEqual(plans["transfer"]["image_transitions"]["train_to_train"], 30)
+            self.assertEqual(sum(plans["inner"]["boxes"].values()), 32)
+            self.assertFalse((alternatives / "train.txt").exists())
+            self.assertEqual(json.loads((alternatives / "plan.json").read_bytes()), plans)
             self.assertEqual(receipt["files"]["manifest.jsonl.gz"], checksum(out / "manifest.jsonl.gz"))
             label = next((out / "labels/train").glob("*.txt"))
             label.chmod(0o600)
