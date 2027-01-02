@@ -35,6 +35,108 @@ def _mini_registry():
 
 @unittest.skipUnless(HAS_TORCH_CV2, "requires torch and cv2")
 class TestPbiomonCascade(unittest.TestCase):
+    def test_flip_maps_back_to_original_and_averages_probabilities(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+
+        from pbiomon_cascade_eval import extract_stage1_proposals, infer_stage2_on_proposals
+        from pbiomon_crop_utils import read_jsonl_gz
+
+        detector = Mock()
+        detector.names = {0: "animal", 1: "person"}
+        boxes = MagicMock(xyxy=torch.tensor([[10., 5., 30., 25.]]), conf=torch.tensor([0.9]))
+        boxes.cls = torch.tensor([0])
+        boxes.__len__.return_value = 1
+        detector.predict.return_value = [SimpleNamespace(orig_shape=(50, 80), boxes=boxes)]
+        with tempfile.TemporaryDirectory() as tmp, patch("ultralytics.YOLO", return_value=detector):
+            root = Path(tmp)
+            img = np.zeros((50, 80, 3), dtype=np.uint8)
+            img[:, 60:] = 255
+            cv2.imwrite(str(root / "pair.png"), img)
+            (root / "images.txt").write_text("pair.png\n")
+            path = extract_stage1_proposals(
+                root / "mock.pt", root / "images.txt", root / "rows.jsonl.gz",
+                registry=_mini_registry(), flip=True, device="cpu",
+            )
+            np.testing.assert_array_equal(detector.predict.call_args.kwargs["source"][0], img[:, ::-1])
+            rows = read_jsonl_gz(path)
+            self.assertEqual(rows[0]["proposals"][0]["xyxy"], [50, 5, 70, 25])
+            model = Mock()
+            model.predict_probs.side_effect = [
+                dict(p_bg=torch.tensor([0.1]), p_person=torch.tensor([0.2]), p_species=torch.tensor([p]),
+                     p_gender=torch.tensor([[1., 0., 0.]]), p_age=torch.tensor([[1., 0., 0., 0.]]))
+                for p in ([0.8, 0.2], [0.4, 0.6])
+            ]
+            pred = infer_stage2_on_proposals(model, rows, workers=0, device=torch.device("cpu"), flip=True)
+            first, second = model.predict_probs.call_args_list
+            torch.testing.assert_close(first.args[0].flip(-1), second.args[0])
+            torch.testing.assert_close(first.args[1], second.args[1])
+            self.assertAlmostEqual(pred[0, 0][0], 0.3)
+            np.testing.assert_allclose(pred[0, 0][1], [0.6, 0.4])
+
+    def test_training_prior_and_conditional_attribute_scores(self):
+        from pbiomon_attr_head import build_attribute_schema
+        from pbiomon_cascade_eval import combine_stage1_stage2_box, compose_exact_scores, species_prior_weights
+
+        schema = build_attribute_schema(_mini_registry())
+        counts = {"0": 6, "1": 3, "4": 1}
+        weights = species_prior_weights(schema, counts, 0.5)
+        np.testing.assert_allclose(weights, [3, 1])
+        self.assertIsNone(species_prior_weights(schema, counts, 0))
+        with self.assertRaises(ValueError):
+            species_prior_weights(schema, counts, float("nan"))
+        raw = np.array([0.5, 0.5])
+        obj, species = combine_stage1_stage2_box(0.8, -1, 0.2, raw, species_weights=weights)
+        np.testing.assert_allclose(raw, [0.5, 0.5])
+        np.testing.assert_allclose(species, [0.75, 0.25])
+        self.assertAlmostEqual(obj, 0.8)
+
+        sp = np.asarray(schema["cls_to_sp"])
+        ga = np.asarray(schema["cls_to_g"]) * 4 + schema["cls_to_a"]
+        valid = np.zeros((2, 12))
+        valid[sp, ga] = 1
+        args = (species, np.full(3, 1/3), np.full(4, 0.25), valid, sp, ga)
+        np.testing.assert_allclose(compose_exact_scores(*args), [0.75/4] * 4 + [0.25/2] * 2)
+        # Temper only the probability conditional on species, never the species score.
+        np.testing.assert_allclose(compose_exact_scores(*args, power=0.5), [0.375] * 4 + [0.25/np.sqrt(2)] * 2)
+
+    def test_mirror_vote_preserves_crop_identity_and_unmatched_boxes(self):
+        from pbiomon_cascade_eval import refine_animal_boxes
+
+        base = [{"image": "x", "w": 100, "h": 60, "proposals": [
+            {"s1_cls": 0, "xyxy": [0, 0, 20, 20], "conf": 0.75},
+            {"s1_cls": 0, "xyxy": [50, 0, 70, 20], "conf": 0.3},
+        ]}]
+        mirror = [{**base[0], "proposals": [{"s1_cls": 0, "xyxy": [4, 0, 24, 20], "conf": 0.25}]}]
+        props = refine_animal_boxes(base, mirror)[0]["proposals"]
+        np.testing.assert_allclose(props[0]["xyxy"], [1, 0, 21, 20])
+        self.assertEqual(props[0]["conf"], 0.75)
+        self.assertEqual(props[1], base[0]["proposals"][1])
+        self.assertEqual(base[0]["proposals"][0]["xyxy"][0], 0)
+        with self.assertRaises(ValueError):
+            refine_animal_boxes(base, [{**mirror[0], "image": "other"}])
+
+    def test_joint_routing_keeps_people_and_counts_animal_alerts(self):
+        from pbiomon_cascade_v2_joint_eval import evaluate_joint_operating_point
+
+        box = {"xyxy": [0, 0, 20, 20], "cls": 0, "conf": 0.3}
+        person = {**box, "cls": 1}
+        opts = dict(conf_s1=0.2, person_direct_conf=0.45, theta_bg=0.7, theta_person=0.5)
+        args = (
+            [{"preds": [box]}], {(0, 0): (0.7, 0.)},
+            [{"image": "human", "gts": [person], "preds": [person, box], "is_ir": True}],
+            {(0, 0): (0.9, 0.), (0, 1): (0., 0.)}, {"human"},
+            [{"gts": [box], "proposals": [box]}], {(0, 0): (0.6, 0.)},
+        )
+        old = evaluate_joint_operating_point(*args, **opts)
+        self.assertEqual(old["human_domain"]["stage2_lost_person_imgs"], 1)
+        result = evaluate_joint_operating_point(*args, **opts, protect_person=True)
+        self.assertEqual(result["empty_domain"]["joint_empty_acc"], 1)
+        self.assertEqual(result["human_domain"]["ir_joint_recall"], 1)
+        self.assertEqual(result["human_domain"]["joint_animal_imgs"], 1)
+        self.assertEqual(result["animal_domain_gating"]["joint_box_recall_at_iou50"], 1)
+
     def test_crop_extraction_metadata_and_ir_detection(self):
         from pbiomon_crop_utils import box_iou_matrix, extract_square_crop, is_night_ir_bgr
 

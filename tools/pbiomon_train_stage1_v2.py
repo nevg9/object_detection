@@ -19,6 +19,7 @@ import torch
 import pbiomon_augment
 from pbiomon_crop_utils import (
     box_iou_matrix,
+    is_night_ir_bgr,
     label_path_for_image,
     read_jsonl_gz,
     write_jsonl_gz,
@@ -97,12 +98,13 @@ def _match_ap_per_class(
     precision = tpc / np.maximum(tpc + fpc, 1e-12)
 
     aps = np.zeros(len(iou_thresholds), dtype=np.float64)
+    integrate = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
     for t_idx in range(len(iou_thresholds)):
         mrec = np.concatenate(([0.0], recall[:, t_idx], [1.0]))
         mpre = np.concatenate(([1.0], precision[:, t_idx], [0.0]))
         mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))
         x = np.linspace(0, 1, 101)
-        aps[t_idx] = float(np.trapz(np.interp(x, mrec, mpre), x))
+        aps[t_idx] = float(integrate(np.interp(x, mrec, mpre), x))
 
     m005 = conf_arr >= 0.05
     m020 = conf_arr >= 0.20
@@ -243,6 +245,7 @@ def _predict_list_sharded(
     world_size: int,
     read_gts: bool = True,
     tag: str = "eval",
+    include_ir: bool = False,
 ) -> list[dict[str, Any]]:
     import cv2
     from PIL import ImageFile
@@ -273,7 +276,7 @@ def _predict_list_sharded(
             device=device,
             verbose=False,
         )
-        for img_path, res in zip(valid_paths, results):
+        for img_path, bgr, res in zip(valid_paths, valid_bgrs, results):
             oh, ow = int(res.orig_shape[0]), int(res.orig_shape[1])
             preds = []
             if res.boxes is not None and len(res.boxes) > 0:
@@ -305,6 +308,7 @@ def _predict_list_sharded(
                 "h": oh,
                 "preds": preds,
                 "gts": gts,
+                **({"is_ir": bool(is_night_ir_bgr(bgr))} if include_ir else {}),
             })
         if rank == 0 and ((start // batch_size) % 25 == 0 or start + batch_size >= len(shard)):
             done = min(start + batch_size, len(shard))

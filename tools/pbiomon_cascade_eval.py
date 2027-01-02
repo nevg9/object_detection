@@ -81,6 +81,7 @@ def combine_stage1_stage2_box(
     *,
     alpha: float = 0.5,
     beta: float = 0.0,
+    species_weights: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray]:
     """Combine Stage-1 objectness & optional species prior with Stage-2 foreground & species probs."""
     s_det = float(np.clip(det_conf, 1e-6, 1.0))
@@ -89,6 +90,8 @@ def combine_stage1_stage2_box(
 
     p_sp = np.asarray(p_species, dtype=np.float64)
     p_sp = np.clip(p_sp, 1e-7, 1.0)
+    if species_weights is not None:
+        p_sp *= species_weights
     p_sp /= p_sp.sum()
 
     if beta > 0.0 and 0 <= int(s1_sp_id) < len(p_sp):
@@ -101,6 +104,29 @@ def combine_stage1_stage2_box(
         fused /= max(float(fused.sum()), 1e-12)
         p_sp = fused
     return float(s_obj), p_sp.astype(np.float32)
+
+
+def species_prior_weights(schema, train_class_counts, power):
+    """Use the same per-species counts as Stage-2 training, without changing BG or person."""
+    if not np.isfinite(power) or not 0 <= power <= 1:
+        raise ValueError("species_prior_power must be in [0, 1]")
+    if power == 0:
+        return None
+    counts = pbiomon_attr_head.aggregate_species_train_counts(
+        train_class_counts, schema["cls_to_sp"], schema["nc_sp"]
+    )
+    return np.array([max(counts[str(i)], 1) ** power for i in range(schema["nc_sp"])])
+
+
+def compose_exact_scores(p_sp, p_g, p_a, valid, cls_to_sp, cls_to_ga, power=1.0):
+    """Rank legal tuples. Non-unit powers give ranking scores, not calibrated probabilities."""
+    ga = (p_g[:, None] * p_a[None, :]).reshape(12)
+    # Explicit 12-term reduction avoids spurious floating point warnings from some BLAS kernels.
+    denom = np.maximum(np.einsum("sk,k->s", valid, ga), 1e-6)
+    if power == 1.0:
+        return (p_sp / denom)[cls_to_sp] * ga[cls_to_ga]
+    conditional = ga[cls_to_ga] / denom[cls_to_sp]
+    return p_sp[cls_to_sp] * conditional ** power
 
 
 def should_route_to_stage2(
@@ -133,6 +159,7 @@ def extract_stage1_proposals(
     mine_hard_neg_iou: float | None = None,
     rank: int = 0,
     world_size: int = 1,
+    flip: bool = False,
 ) -> Path:
     """Run Stage-1 YOLO detector on an image list and save compact proposal records (JSONL.GZ)."""
     from PIL import ImageFile
@@ -171,7 +198,7 @@ def extract_stage1_proposals(
             if bgr is None or bgr.size == 0:
                 continue
             valid_paths.append(p)
-            valid_bgrs.append(bgr)
+            valid_bgrs.append(cv2.flip(bgr, 1) if flip else bgr)
         if not valid_paths:
             continue
         results = model.predict(
@@ -181,6 +208,7 @@ def extract_stage1_proposals(
             iou=nms_iou,
             max_det=max_det,
             agnostic_nms=agnostic_nms,
+            **({"rect": False} if flip else {}),
             half=torch.cuda.is_available(),
             device=device,
             verbose=False,
@@ -194,6 +222,9 @@ def extract_stage1_proposals(
                 conf_arr = boxes_obj.conf.detach().cpu().numpy()
                 cls_arr = boxes_obj.cls.detach().cpu().numpy().astype(int)
                 for box, score, cid in zip(xyxy_arr, conf_arr, cls_arr):
+                    if flip:
+                        box = box.copy()
+                        box[[0, 2]] = orig_w - box[[2, 0]]
                     cid = int(cid)
                     if is_two_class_s1:
                         # 2-class Stage-1 (0: animal, 1: person): emit animal boxes as class-agnostic proposals
@@ -274,6 +305,36 @@ def extract_stage1_proposals(
     return target_path
 
 
+def refine_animal_boxes(records, mirror_records, min_iou=0.55):
+    """Vote on locations after crop inference. Both lists use original image coordinates."""
+    by_image = {r["image"]: r for r in mirror_records}
+    if (len(by_image) != len(mirror_records) or len(by_image) != len(records)
+            or set(by_image) != {r["image"] for r in records}):
+        raise ValueError("Box voting requires identical, unique image sets")
+    refined = []
+    for rec in records:
+        other = by_image[rec["image"]]
+        if (rec["w"], rec["h"]) != (other["w"], other["h"]):
+            raise ValueError("Box voting requires identical image dimensions")
+        base, votes = rec["proposals"], other["proposals"]
+        if any(p.get("s1_cls") != 0 for p in base + votes):
+            raise ValueError("Box voting requires Cascade v2 animal proposals")
+        if not base or not votes:
+            refined.append(rec)
+            continue
+        boxes = np.asarray([p["xyxy"] for p in base], dtype=np.float32)
+        aux = np.asarray([p["xyxy"] for p in votes], dtype=np.float32)
+        ious = box_iou_matrix(boxes, aux)
+        props = list(base)
+        for i, j in enumerate(ious.argmax(1)):
+            if ious[i, j] >= min_iou:
+                a, b = base[i]["conf"], votes[j]["conf"]
+                if a + b > 0:
+                    props[i] = {**base[i], "xyxy": ((a * boxes[i] + b * aux[j]) / (a + b)).tolist()}
+        refined.append({**rec, "proposals": props})
+    return refined
+
+
 class _ProposalCropDataset(Dataset):
     """Loads full-res images once per proposal batch and yields standardized crops + 5-d meta."""
 
@@ -321,6 +382,7 @@ def infer_stage2_on_proposals(
     workers: int = 4,
     device: torch.device,
     temp: float = 1.0,
+    flip: bool = False,
 ) -> dict[tuple[int, int], tuple[float, np.ndarray, np.ndarray, np.ndarray]]:
     """Run Stage-2 classifier on all proposals, returning {(img_idx, prop_idx): (p_bg, p_sp, p_g, p_a)}."""
     flat_items: list[tuple[int, int, str, list[float]]] = []
@@ -344,6 +406,10 @@ def infer_stage2_on_proposals(
         metas = metas.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp):
             out = model.predict_probs(imgs, metas, temp=temp)
+            if flip:
+                # The five metadata fields (size, aspect, vertical center, IR) are flip invariant.
+                flipped = model.predict_probs(imgs.flip(-1), metas, temp=temp)
+                out = {key: (val + flipped[key]) * 0.5 for key, val in out.items()}
         p_non_animal = out["p_bg"] + out.get("p_person", 0.0)
         p_bg = p_non_animal.clamp(0.0, 1.0).cpu().numpy()
         p_sp = out["p_species"].cpu().numpy()
@@ -368,6 +434,8 @@ def evaluate_cascade_records(
     top_k_species: int = 5,
     min_score: float = 0.001,
     attr_conf_thr: float = 0.25,
+    species_prior_power: float = 0.0,
+    attribute_score_power: float = 1.0,
 ) -> dict[str, Any]:
     """Compute Archive Exact-1283, Species-431, Buckets, and Attr@0.25 metrics on proposal records.
 
@@ -383,6 +451,9 @@ def evaluate_cascade_records(
     cls_to_ga = cls_to_g * 4 + cls_to_a
     sp_valid_ga = np.zeros((nc_sp, 12), dtype=np.float32)
     sp_valid_ga[cls_to_sp, cls_to_ga] = 1.0
+    weights = species_prior_weights(schema, train_class_counts, species_prior_power)
+    if not np.isfinite(attribute_score_power) or attribute_score_power <= 0:
+        raise ValueError("attribute_score_power must be positive and finite")
 
     ex_tp_list, ex_conf_list, ex_pcls_list, ex_tcls_list = [], [], [], []
     sp_tp_list, sp_conf_list, sp_pcls_list, sp_tcls_list = [], [], [], []
@@ -418,7 +489,9 @@ def evaluate_cascade_records(
             if use_s2:
                 routed_props += 1
                 p_bg, p_sp_raw, p_g, p_a = stage2_preds[(img_idx, prop_idx)]
-                s_obj, p_sp = combine_stage1_stage2_box(det_conf, s1_sp, p_bg, p_sp_raw, alpha=alpha, beta=beta)
+                s_obj, p_sp = combine_stage1_stage2_box(
+                    det_conf, s1_sp, p_bg, p_sp_raw, alpha=alpha, beta=beta, species_weights=weights
+                )
 
                 # Species top-K emissions
                 sp_score_vec = s_obj * p_sp
@@ -433,10 +506,9 @@ def evaluate_cascade_records(
                         sp_cids.append(int(sid))
 
                 # Exact-1283 composition
-                ga = (p_g[:, None] * p_a[None, :]).reshape(12)
-                denom = np.maximum(sp_valid_ga @ ga, 1e-6)
-                p_sp_norm = p_sp / denom
-                ex_score_vec = s_obj * (p_sp_norm[cls_to_sp] * ga[cls_to_ga])
+                ex_score_vec = s_obj * compose_exact_scores(
+                    p_sp, p_g, p_a, sp_valid_ga, cls_to_sp, cls_to_ga, attribute_score_power
+                )
                 k_ex = min(top_k_exact, len(ex_score_vec))
                 top_ex_idx = np.argpartition(ex_score_vec, -k_ex)[-k_ex:]
                 top_ex_idx = top_ex_idx[np.argsort(ex_score_vec[top_ex_idx])[::-1]]
@@ -613,6 +685,7 @@ def main():
     p_ext.add_argument("--max-images", type=int, default=0)
     p_ext.add_argument("--mine-hard-neg-iou", type=float, default=None)
     p_ext.add_argument("--class-aware-nms", action="store_true")
+    p_ext.add_argument("--flip-images", action="store_true", help="Mirror images and map boxes back before saving")
 
     p_eval = sub.add_parser("evaluate", help="Evaluate Stage-1 + Stage-2 cascade on Archive proposals")
     p_eval.add_argument("--frozen", type=Path, required=True)
@@ -626,9 +699,20 @@ def main():
     p_eval.add_argument("--beta", type=float, default=0.0)
     p_eval.add_argument("--gate-conf", type=float, default=None)
     p_eval.add_argument("--temp", type=float, default=1.0)
+    p_eval.add_argument("--species-prior-power", type=float, default=0.0,
+                        help="Exponent for training species frequencies applied before renormalization")
+    p_eval.add_argument("--attribute-score-power", type=float, default=1.0,
+                        help="Exponent on the conditional attribute score for Exact ranking only")
+    p_eval.add_argument("--flip-crops", action="store_true", help="Average original and flipped Stage-2 probabilities")
+    p_eval.add_argument("--box-vote-proposals", type=Path,
+                        help="Cascade v2 mirrored proposals in original coordinates, used only for final box coordinates")
     p_eval.add_argument("--cache-dir", type=str, default=None)
 
     args = parser.parse_args()
+    if args.cmd == "evaluate" and (
+        args.flip_crops or args.box_vote_proposals or args.species_prior_power != 0 or args.attribute_score_power != 1
+    ) and args.stage2_ckpt is None:
+        parser.error("Stage-2 scoring options require --stage2-ckpt")
     registry = json.loads((args.frozen / "classes.json").read_bytes())
 
     if args.cmd == "extract-proposals":
@@ -653,6 +737,7 @@ def main():
             batch_size=args.batch,
             device=device,
             agnostic_nms=not args.class_aware_nms,
+            flip=args.flip_images,
             max_images=args.max_images,
             mine_hard_neg_iou=args.mine_hard_neg_iou,
             rank=rank,
@@ -715,6 +800,9 @@ def main():
             sd = ckpt.get("ema_state_dict") or ckpt["model_state_dict"]
             model.load_state_dict(sd, strict=True)
             model.to(device)
+            scoring = dict(species_prior_power=args.species_prior_power, attribute_score_power=args.attribute_score_power)
+            report["scoring"] = {**scoring, "flip_crops": args.flip_crops, "temperature": args.temp,
+                                 "stage2_ckpt": str(args.stage2_ckpt), "proposals": str(args.proposals)}
             s2_preds = infer_stage2_on_proposals(
                 model,
                 records,
@@ -724,14 +812,19 @@ def main():
                 workers=args.workers,
                 device=device,
                 temp=args.temp,
+                flip=args.flip_crops,
             )
+            if args.box_vote_proposals is not None:
+                records = refine_animal_boxes(records, read_jsonl_gz(args.box_vote_proposals))
+                report["scoring"]["box_vote_proposals"] = str(args.box_vote_proposals)
             if args.grid_search:
                 grid = []
                 beta_grid = (0.0, 0.2, 0.35) if has_s1_species else (0.0,)
                 for alpha in (0.3, 0.5, 0.7):
                     for beta in beta_grid:
                         res = evaluate_cascade_records(
-                            records, s2_preds, schema=schema, train_class_counts=train_counts, alpha=alpha, beta=beta
+                            records, s2_preds, schema=schema, train_class_counts=train_counts, alpha=alpha, beta=beta,
+                            **scoring,
                         )
                         grid.append(res)
                         print(
@@ -756,6 +849,7 @@ def main():
                             alpha=best["alpha"],
                             beta=best["beta"],
                             gate_conf=g_thr,
+                            **scoring,
                         )
                         gating.append(gres)
                         print(
@@ -774,6 +868,7 @@ def main():
                     alpha=args.alpha,
                     beta=args.beta,
                     gate_conf=args.gate_conf,
+                    **scoring,
                 )
 
         args.out.parent.mkdir(parents=True, exist_ok=True)
