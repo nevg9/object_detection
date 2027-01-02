@@ -105,7 +105,35 @@ ln -s "$W/probe/head.pt" "$OUT/head.pt"
 
 当前结果保存在 image1 的 `/mnt/data2/pbiomon-cascade-v2/runs/stage2_calibrate60_20270102`。训练特征、权重以及 v2 与 A 复评保存在同级 `stage2_exact60_20270102`。串行训练的 `comparison.json` 只记录各轮同预算的结果和首次冻结特征实验。独立的校准实验以各自的 `assessment.json` 为准。更换主干权重后需重新提取训练特征并重新训练分类头。
 
-## 单次前向的在线评分
+## 两阶段部署
+
+第一阶段保留检测器和原有的人物保护逻辑。第二阶段只加载一个文件，输入裁剪、五维元数据和每个框的检测置信度，一次调用返回物种、性别、年龄、背景、人物和完整类别分数。完整类别头复用同一次图像编码。服务端无需类别频次文件、训练数据、检索系统或另外的推理服务。类别表用于把结果编号转换成名称，必须核对其摘要及顺序。
+
+下面在代码根目录导出一份第二阶段模型。示例使用原校准分类头，把 `--head` 换成候选训练目录的 `head.pt` 即可导出对应版本。脚本先核对分类头和第二阶段权重，再用不同批量大小对照原模型的所有输出。
+
+```bash
+R=/mnt/data2/pbiomon-cascade-v2
+T=/mnt/data2/pbiomon-training-v1
+export HF_HUB_OFFLINE=1
+/home/yuzhong/miniconda3/envs/torch2/bin/python tools/pbiomon_stage2_online.py \
+  --head "$R/runs/stage2_exact60_20270102/probe/head.pt" \
+  --checkpoint "$R/runs/stage2_dinov2_433_v2/last_stage2.pt" \
+  --frozen "$T/deterministic-v2-sp2000/frozen" --bundle-stage2 \
+  --cache-dir "$T/cascade-v1/hf_cache" --out "$R/runs/stage2-v2-bundled.pt"
+```
+
+```python
+import torch
+
+stage2 = torch.jit.load(stage2_path, map_location=device).eval()
+assert stage2.registry_sha256 == registry_sha256
+with torch.inference_mode():
+    output = stage2(crops, metadata, detection)
+```
+
+输入为非空批次，采用[与评测相同的裁剪和归一化](../tools/pbiomon_cascade_eval.py)。`crops` 的形状是 `[N, 3, 224, 224]`，`metadata` 为 `[N, 5]`，`detection` 为 `[N]`。导出的模型携带 `image_size`、`context_margin`、`stage2_sha256` 和 `registry_sha256`。筛查阈值继续使用原来的检测、背景和人物概率。不要再次乘入检测置信度。
+
+### 单独核对评分层
 
 [在线评分模块](../tools/pbiomon_stage2_online.py)将 25% 完整类别头、频次偏移、小类降权、20% 物种融合和合法标签映射打包。导出时读训练统计，导出后只需部署已有模型、类别表和评分文件。使用相同裁剪、元数据与原来的背景和人物路由。输出 `p_species` 已做物种先验修正，`exact_scores` 已包含检测置信度与属性指数 0.65，后面不要重复乘权。完整类别分数用于排序，不能当作校准概率。
 

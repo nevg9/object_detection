@@ -169,7 +169,7 @@ class TestStage2Factors(unittest.TestCase):
         from pbiomon_attr_head import build_attribute_schema
         from pbiomon_cascade_eval import combine_stage1_stage2_box, compose_exact_scores
         from pbiomon_stage2_model import build_stage2_from_registry
-        from pbiomon_stage2_online import OnlineExactHead, load_online_head, predict_online
+        from pbiomon_stage2_online import OnlineExactHead, compile_stage2, load_online_head, predict_online
         from pbiomon_stage2_probe import adjust_head_prior, normalized_features
 
         torch.manual_seed(7)
@@ -218,6 +218,21 @@ class TestStage2Factors(unittest.TestCase):
             np.testing.assert_allclose(result["exact_scores"][i], det * exact, atol=2e-6)
             single = predict_online(model, head, images[i:i+1], meta[i:i+1], scores[i:i+1])
             torch.testing.assert_close(single["exact_scores"][0], result["exact_scores"][i])
+        bundled = compile_stage2(model, head, 64, .12)
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "stage2.pt")
+            torch.jit.save(bundled, path)
+            reloaded = torch.jit.load(path)
+        self.assertEqual(reloaded.registry_sha256, "test")
+        self.assertEqual(reloaded.image_size, 64)
+        self.assertEqual(reloaded.context_margin, .12)
+        outputs = reloaded(images, meta, scores)
+        for key in result:
+            torch.testing.assert_close(outputs[key], result[key])
+        with self.assertRaises(torch.jit.Error):
+            reloaded(images, meta, scores[:1])
+        with self.assertRaises(torch.jit.Error):
+            reloaded(images[:, :, :-1], meta, scores)
 
     def test_prior_correction_uses_training_frequencies_and_applies_species_prior_once(self):
         from pbiomon_stage2_probe import adjust_head_prior
