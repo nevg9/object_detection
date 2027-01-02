@@ -128,6 +128,33 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
+    def test_pairwise_loss_uses_only_same_species_different_labels(self):
+        from pbiomon_stage2_probe import WithinSpeciesPairs, fit_global
+        y = torch.tensor([4, 1, 1, 2, 1, 3, 2, 4, 4])
+        species = torch.tensor([0, 0, 0, 0, 1, 1])
+        counts = torch.bincount(y, minlength=len(species))
+        draw = WithinSpeciesPairs(y, counts, species)
+        for _ in range(10):
+            negative = draw.draw()
+            use = negative >= 0
+            self.assertTrue(torch.equal(use, y != 4))
+            self.assertTrue(torch.equal(species[y[negative[use]]], species[y[use]]))
+            self.assertTrue((y[negative[use]] != y[use]).all())
+        solo = WithinSpeciesPairs(y, counts, torch.arange(len(counts)))
+        self.assertTrue((solo.draw() == -1).all())
+        x = torch.randn(len(y), 8)
+        for strength in (0., .5):
+            torch.manual_seed(42)
+            w, b, loss = fit_global(x, y, counts, 3, 2, species=species, ranking_weight=strength)
+            self.assertEqual(w.shape, (len(counts), x.shape[1]))
+            self.assertTrue(np.isfinite(loss).all())
+            if strength == 0.:
+                ref = w.detach().clone()
+            else:
+                self.assertFalse(torch.equal(w, ref))
+        with self.assertRaises(ValueError):
+            fit_global(x, y, counts, 3, 2, ranking_weight=-.5)
+
     def test_legacy_replay_only_ignores_new_detector_diagnostics(self):
         from pbiomon_stage2_probe_eval import verify_baseline
         key = "archive_animal_alpha100_ungated"

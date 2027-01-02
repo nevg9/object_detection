@@ -347,19 +347,52 @@ def fit(args):
     if args.task == "age":
         weight, bias, losses, used = fit_age(x, y, build_attribute_schema(registry), args.epochs)
     else:
-        weight, bias, losses = fit_global(x, y, counts, info["cap"], args.epochs)
+        species = torch.tensor(build_attribute_schema(registry)["cls_to_sp"], device=device)
+        weight, bias, losses = fit_global(x, y, counts, info["cap"], args.epochs,
+                                          species=species, ranking_weight=args.ranking_weight)
         used = len(y)
     if not np.isfinite(losses).all():
         raise ValueError("Non-finite training loss")
     metadata = dict(sample=info, checkpoint_sha256=checkpoint, task=args.task, used=used,
                     decode_failures=info["selected"] - len(y), loss=losses, seed=args.seed)
+    if args.ranking_weight:
+        metadata.update(objective="pairwise_same_species", ranking_weight=args.ranking_weight)
     write_json(args.work / "fit.json", metadata)
     state = dict(weight=weight.detach().cpu(), bias=bias.detach().cpu(), center=center.cpu(),
                  scale=scale.cpu(), counts=counts.cpu(), metadata=metadata)
     torch.save(state, args.work / "head.pt")
 
 
-def fit_global(x, y, counts, cap, epochs):
+class WithinSpeciesPairs:
+    """Training only. Pick a different annotated class uniformly, then draw one of its boxes."""
+
+    def __init__(self, labels, counts, species):
+        if species is None or species.shape != counts.shape:
+            raise ValueError("Pairwise supervision requires a species per complete label")
+        self.labels = labels
+        self.order = torch.argsort(labels, stable=True)
+        self.counts = counts
+        self.start = counts.cumsum(0) - counts
+        allowed = (species[:, None] == species[None, :]) & (counts[None, :] > 0)
+        allowed.fill_diagonal_(False)
+        self.num = allowed.sum(1)
+        self.other = nn.utils.rnn.pad_sequence([torch.where(row)[0] for row in allowed], batch_first=True)
+
+    def draw(self):
+        y = self.labels
+        if not self.other.size(1):
+            return torch.full_like(y, -1)
+        n = self.num[y]
+        alternative = self.other[y, (torch.rand(len(y), device=y.device) * n).long()]
+        offset = (torch.rand(len(y), device=y.device) * self.counts[alternative]).long()
+        # Skip species with only one observed class. Their ordinary CE loss stays active.
+        return self.order[self.start[alternative] + offset].masked_fill(n == 0, -1)
+
+
+def fit_global(x, y, counts, cap, epochs, *, species=None, ranking_weight=0.):
+    if not np.isfinite(ranking_weight) or ranking_weight < 0:
+        raise ValueError("Ranking weight must be finite and nonnegative")
+    pairs = WithinSpeciesPairs(y, counts, species) if ranking_weight else None
     head = nn.Linear(x.shape[1], len(counts)).to(x.device)
     optimizer = torch.optim.AdamW(head.parameters(), lr=.002, weight_decay=.05)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
@@ -368,9 +401,18 @@ def fit_global(x, y, counts, cap, epochs):
     losses = []
     for epoch in range(epochs):
         total = 0.
+        negative = pairs.draw() if pairs is not None else None
         for ids in torch.randperm(len(y), device=x.device).split(1024):
             logits = head(nn.functional.dropout(x[ids], p=.2, training=True))
             loss = nn.functional.cross_entropy(logits, y[ids], weight=weights)
+            if negative is not None:
+                keep = ids[negative[ids] >= 0]
+                if len(keep):
+                    # Rank a true box above a same-species counterexample for that exact label.
+                    delta = nn.functional.dropout(x[keep] - x[negative[keep]], p=.2, training=True)
+                    margin = (delta * head.weight[y[keep]]).sum(1)
+                    w = weights[y[keep]]
+                    loss = loss + ranking_weight * (nn.functional.softplus(1. - margin) * w).sum() / w.sum()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -398,6 +440,8 @@ def main():
     train.add_argument("--checkpoint", type=Path, required=True)
     train.add_argument("--epochs", type=int, default=20)
     train.add_argument("--task", choices=["exact", "age"], default="exact")
+    train.add_argument("--ranking-weight", type=float, default=0.,
+                       help="Add a same-species pairwise training loss to the exact head")
     train.add_argument("--features", type=Path, help="Read previously extracted training shards without changing them")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
@@ -408,6 +452,8 @@ def main():
     elif args.command == "extract":
         extract(args)
     else:
+        if args.ranking_weight and args.task != "exact":
+            parser.error("--ranking-weight supports the exact head only")
         if args.epochs < 1 or (args.work / "head.pt").exists():
             raise ValueError("Expected a positive epoch budget and a fresh head")
         fit(args)
