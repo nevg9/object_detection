@@ -182,7 +182,7 @@ def normalized_features(x, center, scale):
 
 
 @torch.inference_mode()
-def exact_logits(head_path, features, keys, checkpoint_sha256, frozen):
+def exact_logits(head_path, features, keys, checkpoint_sha256, frozen, *, predictions=None):
     """Score already extracted crops. Ground truth never enters the classifier."""
     head = torch.load(head_path, map_location="cpu", weights_only=True)
     info = head["metadata"]["sample"]
@@ -202,9 +202,60 @@ def exact_logits(head_path, features, keys, checkpoint_sha256, frozen):
     species = torch.tensor(build_attribute_schema(registry)["cls_to_sp"])
     unsupported = torch.isin(species, species[head["counts"] == 0])
     out[:, unsupported] = 0.
+    if head["metadata"].get("task") == "age":
+        if predictions is None:
+            raise ValueError("Age-only scoring requires aligned original gender probabilities")
+        gender = torch.tensor(build_attribute_schema(registry)["cls_to_g"])
+        original = torch.as_tensor(np.stack([predictions[k][3] for k in keys])).float()
+        out += original.clamp_min(1e-12).log()[:, gender]
     if not torch.isfinite(out).all():
         raise ValueError("Non-finite classifier output")
     return dict(zip(keys, out.numpy()))
+
+
+def fit_age(x, y, schema, epochs):
+    """Learn shared and species-specific age contrasts without cross-species negatives."""
+    device = x.device
+    nc, dim = schema["nc_sp"], x.shape[1]
+    sp = torch.tensor(schema["cls_to_sp"], device=device)
+    age = torch.tensor(schema["cls_to_a"], device=device)
+    n = torch.bincount(4 * sp[y] + age[y], minlength=nc * 4).reshape(nc, 4)
+    use = ((n > 0).sum(1) > 1)[sp[y]]
+    if not use.any():
+        raise ValueError("Expected multiple age states in at least one species")
+    s, a = sp[y[use]], age[y[use]]
+    x = x[use]
+    # Remove the species mean, and fold the centering back into the bias for inference.
+    mean = x.new_zeros(nc, dim).index_add_(0, s, x) / n.sum(1, keepdim=True).clamp_min(1)
+    x = x - mean[s]
+    shared = nn.Parameter(x.new_zeros(4, dim))
+    local = nn.Parameter(x.new_zeros(nc, 4, dim))
+    optimizer = torch.optim.AdamW([shared, local], lr=.001, weight_decay=.05)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
+    # Discount very small age cells when estimating the species-specific direction.
+    strength = .5 * (n.float() / (n + 32)).sqrt()
+    prior = .5 * n.clamp_min(1).float().log()
+    losses = []
+    for epoch in range(epochs):
+        total = 0.
+        for idx in torch.randperm(len(x), device=device).split(512):
+            species = s[idx]
+            z = nn.functional.dropout(x[idx], p=.2, training=True)
+            residual = torch.bmm(local[species], z.unsqueeze(2)).squeeze(2)
+            logits = z @ shared.T + strength[species] * residual + prior[species]
+            logits = logits.masked_fill(n[species] == 0, -torch.inf)
+            loss = nn.functional.cross_entropy(logits, a[idx])
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            total += float(loss.detach()) * len(idx)
+        sched.step()
+        losses.append(total / len(x))
+        print(f"[age head] epoch={epoch+1} loss={losses[-1]:.5f}", flush=True)
+    with torch.no_grad():
+        weight = shared[age] + strength[sp, age, None] * local[sp, age]
+        bias = prior[sp, age] - (weight * mean[sp]).sum(1)
+    return weight, bias, losses, len(x)
 
 
 def fit(args):
@@ -212,7 +263,7 @@ def fit(args):
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = checksum(args.checkpoint)
-    info, x, y = load_training(args.work, args.frozen, checkpoint)
+    info, x, y = load_training(args.features or args.work, args.frozen, checkpoint)
     registry = json.loads((args.frozen / "classes.json").read_bytes())
     x, y = x.to(device).float(), y.to(device)
     counts = torch.bincount(y, minlength=len(registry))
@@ -220,15 +271,31 @@ def fit(args):
         raise ValueError("Image decode failures eliminated a training class")
     center, scale = x.mean(0), x.std(0, unbiased=False).clamp_min(.01)
     x = normalized_features(x, center, scale)
-    head = nn.Linear(x.shape[1], len(registry)).to(device)
+    if args.task == "age":
+        weight, bias, losses, used = fit_age(x, y, build_attribute_schema(registry), args.epochs)
+    else:
+        weight, bias, losses = fit_global(x, y, counts, info["cap"], args.epochs)
+        used = len(y)
+    if not np.isfinite(losses).all():
+        raise ValueError("Non-finite training loss")
+    metadata = dict(sample=info, checkpoint_sha256=checkpoint, task=args.task, used=used,
+                    decode_failures=info["selected"] - len(y), loss=losses, seed=args.seed)
+    write_json(args.work / "fit.json", metadata)
+    state = dict(weight=weight.detach().cpu(), bias=bias.detach().cpu(), center=center.cpu(),
+                 scale=scale.cpu(), counts=counts.cpu(), metadata=metadata)
+    torch.save(state, args.work / "head.pt")
+
+
+def fit_global(x, y, counts, cap, epochs):
+    head = nn.Linear(x.shape[1], len(counts)).to(x.device)
     optimizer = torch.optim.AdamW(head.parameters(), lr=.002, weight_decay=.05)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
     # Temper imbalance after capping the dominant classes. No held-out frequencies.
-    weights = (info["cap"] / counts.clamp_min(1).float()).sqrt().clamp_max(5.)
+    weights = (cap / counts.clamp_min(1).float()).sqrt().clamp_max(5.)
     losses = []
-    for epoch in range(args.epochs):
+    for epoch in range(epochs):
         total = 0.
-        for ids in torch.randperm(len(y), device=device).split(1024):
+        for ids in torch.randperm(len(y), device=x.device).split(1024):
             logits = head(nn.functional.dropout(x[ids], p=.2, training=True))
             loss = nn.functional.cross_entropy(logits, y[ids], weight=weights)
             optimizer.zero_grad(set_to_none=True)
@@ -238,14 +305,7 @@ def fit(args):
         sched.step()
         losses.append(total / len(y))
         print(f"[exact head] epoch={epoch+1} loss={losses[-1]:.5f}", flush=True)
-    if not np.isfinite(losses).all():
-        raise ValueError("Non-finite training loss")
-    metadata = dict(sample=info, checkpoint_sha256=checkpoint, used=len(y), skipped=info["selected"] - len(y),
-                    loss=losses, seed=args.seed)
-    write_json(args.work / "fit.json", metadata)
-    state = dict(weight=head.weight.detach().cpu(), bias=head.bias.detach().cpu(), center=center.cpu(),
-                 scale=scale.cpu(), counts=counts.cpu(), metadata=metadata)
-    torch.save(state, args.work / "head.pt")
+    return head.weight, head.bias, losses
 
 
 def main():
@@ -264,6 +324,8 @@ def main():
     train = stages.add_parser("fit")
     train.add_argument("--checkpoint", type=Path, required=True)
     train.add_argument("--epochs", type=int, default=20)
+    train.add_argument("--task", choices=["exact", "age"], default="exact")
+    train.add_argument("--features", type=Path, help="Read previously extracted training shards without changing them")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     if args.command == "prepare":

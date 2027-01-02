@@ -625,7 +625,7 @@ def main():
         from pbiomon_stage2_probe import exact_logits
 
         logits = exact_logits(args.exact_head, np.concatenate(features), list(archive_s2),
-                              checksum(args.stage2_ckpt), args.frozen)
+                              checksum(args.stage2_ckpt), args.frozen, predictions=archive_s2)
         report["exact_head"] = dict(path=str(args.exact_head), sha256=checksum(args.exact_head),
                                     weight=args.head_weight)
     evaluate_animal_domain(report, archive_rows, archive_s2, schema, train_counts, scoring,

@@ -128,6 +128,20 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
+    def test_conditional_age_uses_only_multi_age_species_and_preserves_gender_odds(self):
+        from pbiomon_stage2_probe import fit_age
+
+        schema = dict(nc_sp=2, cls_to_sp=[0, 0, 0, 1], cls_to_a=[1, 1, 2, 1])
+        x = torch.tensor([[1., .5], [.8, .3], [-1., .1], [100., 20.]])
+        w, b, losses, used = fit_age(x, torch.arange(4), schema, 2)
+        self.assertEqual(used, 3)
+        self.assertTrue(np.isfinite(losses).all())
+        torch.testing.assert_close(w[0], w[1])
+        torch.testing.assert_close(b[0], b[1])
+        self.assertGreater((w[0] - w[2]).abs().sum(), 0.)
+        with self.assertRaisesRegex(ValueError, "multiple age"):
+            fit_age(x[:2], torch.tensor([0, 1]), schema, 1)
+
     def test_conditional_head_leaves_species_distribution_intact(self):
         from pbiomon_cascade_eval import compose_exact_scores
 
