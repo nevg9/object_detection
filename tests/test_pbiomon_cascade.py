@@ -252,7 +252,20 @@ class TestPbiomonCascade(unittest.TestCase):
             (1, 0): (0.02, np.array([0.02, 0.98], dtype=np.float32), np.array([0.01, 0.98, 0.01], dtype=np.float32), np.array([0.01, 0.01, 0.97, 0.01], dtype=np.float32)),
         }
         res_s2 = evaluate_cascade_records(records, s2_preds, schema=schema, train_class_counts=train_counts,
-                                          alpha=0.5, beta=0.0, box_diagnostics=True)
+                                          alpha=0.5, beta=0.0, box_diagnostics=True, class_diagnostics=True)
+        self.assertEqual([r["id"] for r in res_s2["exact_per_class"]], [1, 5])
+        for r in res_s2["exact_per_class"]:
+            self.assertEqual([r[k] for k in ("targets", "covered", "species_emitted", "exact_emitted", "matched50")],
+                             [1] * 5)
+            self.assertGreaterEqual(r["ap50"], .99)
+        self.assertAlmostEqual(np.mean([r["ap50"] for r in res_s2["exact_per_class"]]),
+                               res_s2["exact_1283"]["mAP50"], places=6)
+        missed = evaluate_cascade_records(records, {(0, 0): s2_preds[0, 0], (1, 0): s2_preds[0, 0]},
+                                          schema=schema, train_class_counts=train_counts, top_k_exact=1,
+                                          class_diagnostics=True)
+        self.assertEqual(missed["exact_per_class"][1],
+                         dict(id=5, train_images=20, targets=1, covered=1, species_emitted=0,
+                              exact_emitted=0, predictions=0, matched50=0, ap50=0.))
         self.assertEqual(res_s2["animal_boxes"]["top1_at_iou50"]["exact"], 2)
         self.assertGreaterEqual(res_s2["animal_boxes"]["detector_ap50"], 0.99)
         self.assertGreater(res_s2["exact_1283"]["mAP50"], res_s1["exact_1283"]["mAP50"])

@@ -28,6 +28,7 @@ from pbiomon_cascade_eval import (
 )
 from pbiomon_crop_utils import read_jsonl_gz, write_jsonl_gz
 from pbiomon_stage2_model import Stage2CascadeClassifier, build_stage2_from_registry
+from pbiomon_train import checksum
 from pbiomon_train_stage1_v2 import (
     _gather_rows,
     _load_image_list,
@@ -50,6 +51,20 @@ def attach_archive_origins(frozen: Path, archive_rows):
         raise ValueError("Archive proposal images differ from held-out manifest entries")
     for row in archive_rows:
         row["origin"] = origins[Path(row["image"])]
+
+
+def save_archive_cache(path, args, rows, predictions, features):
+    """Persist one ordered, evaluation-only row per crop, without labels or pixels."""
+    keys = [(i, j) for i, row in enumerate(rows) for j in range(len(row["proposals"]))]
+    if list(predictions) != keys or sum(len(batch) for batch in features) != len(keys):
+        raise ValueError("Archive features and scores do not match proposal order")
+    bg, person, species, gender, age = zip(*predictions.values())
+    with path.open("xb") as f:
+        np.savez(f, indices=np.asarray(keys, dtype=np.int32), features=np.concatenate(features),
+                 bg=np.asarray(bg, dtype=np.float32), person=np.asarray(person, dtype=np.float32),
+                 species=np.stack(species), gender=np.stack(gender), age=np.stack(age),
+                 proposals_sha256=checksum(args.archive_proposals), checkpoint_sha256=checksum(args.stage2_ckpt),
+                 registry_sha256=checksum(args.frozen / "classes.json"))
 
 
 @torch.no_grad()
@@ -365,6 +380,53 @@ def evaluate_joint_operating_point(
     }
 
 
+def load_joint_model(path, registry, cache_dir, device):
+    """Use the same frozen visual encoder for joint evaluation and feature training."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    cfg = ckpt.get("config", {})
+    if int(cfg.get("num_extra_classes", 2)) != 2:
+        raise ValueError("Joint evaluation requires both background and person outputs")
+    model = build_stage2_from_registry(
+        registry, backbone_name=cfg.get("backbone", "dinov2-reg-base"), pretrained=False,
+        cache_dir=cache_dir, embed_dim=int(cfg.get("embed_dim", 512)),
+        sp_emb_dim=int(cfg.get("sp_emb_dim", 64)), dropout=0.0, num_extra_classes=2,
+    )
+    model.load_state_dict(ckpt.get("ema_state_dict") or ckpt["model_state_dict"], strict=True)
+    return model.eval().to(device), cfg, ckpt.get("epoch")
+
+
+def evaluate_animal_domain(report, archive_rows, archive_s2, schema, train_counts, scoring,
+                           *, logits=None, weight=0.):
+    # AP over all proposals, then the historical gate and an actual operating point.
+    # Index the probabilities again after filtering to keep each crop paired with its box.
+    # Preserve the historic alpha095 report keys for the default configuration.
+    alpha = scoring["alpha"]
+    tag = f"{alpha:.2f}" if round(alpha, 2) == alpha else str(alpha)
+    prefix = "archive_animal_alpha" + tag.replace(".", "")
+    for name, cutoff, bg_limit in (
+        (f"{prefix}_ungated", 0.0, None),
+        (f"{prefix}_hard_gated_bg050_per050", 0.0, 0.50),
+        (f"{prefix}_conf020_bg070_per050", 0.20, 0.70),
+    ):
+        filtered, scores = [], {}
+        selected = {} if logits is not None else None
+        for i, row in enumerate(archive_rows):
+            props = []
+            for j, prop in enumerate(row["proposals"]):
+                bg, person, sp, gender, age = archive_s2[(i, j)]
+                if prop["conf"] < cutoff or (bg_limit is not None and (bg >= bg_limit or person >= 0.50)):
+                    continue
+                scores[(i, len(props))] = (min(1.0, bg + person), sp, gender, age)
+                if selected is not None:
+                    selected[i, len(props)] = logits[i, j]
+                props.append(prop)
+            filtered.append({**row, "proposals": props})
+        report[name] = evaluate_cascade_records(
+            filtered, scores, schema=schema, train_class_counts=train_counts, box_diagnostics=True,
+            class_diagnostics=(bg_limit is None), head_logits=selected, head_weight=weight, **scoring
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage1-weights", type=Path, required=True)
@@ -381,11 +443,17 @@ def main():
     parser.add_argument("--save-props-dir", type=Path, default=None)
     parser.add_argument("--protect-person", action="store_true", help="Keep Stage-1 person detections above the cutoff")
     parser.add_argument("--by-origin", action="store_true", help="Report photo and video top-1 exact recall separately")
+    parser.add_argument("--exact-head", type=Path, help="Optional train-only linear classifier")
+    parser.add_argument("--head-weight", type=float, default=0.)
+    parser.add_argument("--archive-cache", type=Path,
+                        help="Save held-out features and probabilities for offline scoring, never for fitting")
     parser.add_argument("--reuse-props", action="store_true", help="Explicitly reuse matching saved empty and human predictions")
     parser.add_argument("--species-prior-power", type=float, default=0.0)
     parser.add_argument("--attribute-score-power", type=float, default=1.0)
     parser.add_argument("--alpha", type=float, default=0.95, help="Detector weight in animal ranking, independent of routing")
     args = parser.parse_args()
+    if not 0 <= args.head_weight <= 1 or (args.exact_head is None) != (args.head_weight == 0):
+        parser.error("Provide --exact-head and a positive --head-weight together")
     if args.reuse_props and not args.save_props_dir:
         parser.error("--reuse-props requires --save-props-dir")
     if not 0.0 <= args.alpha <= 1.0:
@@ -472,22 +540,7 @@ def main():
     if any(p.get("s1_cls") != 0 for row in archive_rows for p in row["proposals"]):
         raise ValueError("Archive must contain only Cascade v2 animal proposals")
     device = torch.device(device_str)
-    ckpt = torch.load(args.stage2_ckpt, map_location="cpu", weights_only=False)
-    cfg = ckpt.get("config", {})
-    if int(cfg.get("num_extra_classes", 2)) != 2:
-        raise ValueError("Joint evaluation requires both background and person outputs")
-    s2_model = build_stage2_from_registry(
-        registry,
-        backbone_name=cfg.get("backbone", "dinov2-reg-base"),
-        pretrained=False,
-        cache_dir=args.cache_dir,
-        embed_dim=int(cfg.get("embed_dim", 512)),
-        sp_emb_dim=int(cfg.get("sp_emb_dim", 64)),
-        dropout=0.0,
-        num_extra_classes=int(cfg.get("num_extra_classes", 2)),
-    )
-    s2_model.load_state_dict(ckpt.get("ema_state_dict") or ckpt["model_state_dict"], strict=True)
-    s2_model.to(device)
+    s2_model, cfg, epoch = load_joint_model(args.stage2_ckpt, registry, args.cache_dir, device)
 
     out_size = int(cfg.get("imgsz", 224))
     ctx_margin = float(cfg.get("context_margin", 0.12))
@@ -503,10 +556,23 @@ def main():
         batch_size=args.s2_batch, workers=args.workers, device=device, keep_full_probs=False,
     )
     print(f"[joint-s2] Inferring Stage-2 on archive ({len(archive_rows)} imgs)...", flush=True)
-    archive_s2 = infer_stage2_detailed(
-        s2_model, archive_rows, prop_key="proposals", out_size=out_size, context_margin=ctx_margin,
-        batch_size=args.s2_batch, workers=args.workers, device=device, keep_full_probs=True,
-    )
+    features = []
+    if args.archive_cache or args.exact_head:
+        hook = s2_model.backbone.register_forward_hook(
+            lambda _model, _inputs, out: features.append(out.detach().half().cpu().numpy())
+        )
+    try:
+        archive_s2 = infer_stage2_detailed(
+            s2_model, archive_rows, prop_key="proposals", out_size=out_size, context_margin=ctx_margin,
+            batch_size=args.s2_batch, workers=args.workers, device=device, keep_full_probs=True,
+        )
+    finally:
+        if args.archive_cache or args.exact_head:
+            hook.remove()
+    if args.archive_cache:
+        save_archive_cache(args.archive_cache, args, archive_rows, archive_s2, features)
+        if not args.exact_head:
+            features.clear()
     print(f"[joint-s2] Stage-2 inference done in {time.time()-t0:.1f}s", flush=True)
 
     # Operating points sweep across (conf_s1, theta_bg)
@@ -550,33 +616,20 @@ def main():
         "stage2_ckpt": str(args.stage2_ckpt),
         "archive_proposals": str(args.archive_proposals),
         "reuse_props": args.reuse_props,
-        "stage2_epoch": ckpt.get("epoch"),
+        "stage2_epoch": epoch,
         "scoring": scoring,
         "operating_points": operating_points,
     }
-    # AP over all proposals, then the historical gate and an actual operating point.
-    # Index the probabilities again after filtering to keep each crop paired with its box.
-    # Preserve the historic alpha095 report keys for the default configuration.
-    tag = f"{args.alpha:.2f}" if round(args.alpha, 2) == args.alpha else str(args.alpha)
-    prefix = "archive_animal_alpha" + tag.replace(".", "")
-    for name, cutoff, bg_limit in (
-        (f"{prefix}_ungated", 0.0, None),
-        (f"{prefix}_hard_gated_bg050_per050", 0.0, 0.50),
-        (f"{prefix}_conf020_bg070_per050", 0.20, 0.70),
-    ):
-        filtered, scores = [], {}
-        for i, row in enumerate(archive_rows):
-            props = []
-            for j, prop in enumerate(row["proposals"]):
-                bg, person, sp, gender, age = archive_s2[(i, j)]
-                if prop["conf"] < cutoff or (bg_limit is not None and (bg >= bg_limit or person >= 0.50)):
-                    continue
-                scores[(i, len(props))] = (min(1.0, bg + person), sp, gender, age)
-                props.append(prop)
-            filtered.append({**row, "proposals": props})
-        report[name] = evaluate_cascade_records(
-            filtered, scores, schema=schema, train_class_counts=train_counts, box_diagnostics=True, **scoring
-        )
+    logits = None
+    if args.exact_head:
+        from pbiomon_stage2_probe import exact_logits
+
+        logits = exact_logits(args.exact_head, np.concatenate(features), list(archive_s2),
+                              checksum(args.stage2_ckpt), args.frozen)
+        report["exact_head"] = dict(path=str(args.exact_head), sha256=checksum(args.exact_head),
+                                    weight=args.head_weight)
+    evaluate_animal_domain(report, archive_rows, archive_s2, schema, train_counts, scoring,
+                           logits=logits, weight=args.head_weight)
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Saved 3-domain joint evaluation report -> {args.out}", flush=True)
 

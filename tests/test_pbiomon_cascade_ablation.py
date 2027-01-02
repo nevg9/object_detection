@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from pbiomon_stage2_ablation import BASE, LIMITS, SCORE, decide, run_series, summary, training_args
+from pbiomon_stage2_ablation import BASE, LIMITS, SCORE, decide, progress, run_series, summary, training_args, with_probe
 
 try:
     import cv2  # noqa: F401
@@ -21,7 +21,46 @@ except ImportError:
 class TestSelection(unittest.TestCase):
     @staticmethod
     def metrics(main=.28):
-        return dict(exact95=main, **{name: .75 for name in LIMITS})
+        return dict(exact50=main, **{name: .75 for name in LIMITS})
+
+    def test_exact50_is_primary_and_the_target_is_independent_of_regression_screening(self):
+        base = self.metrics(.46)
+        self.assertFalse(decide(dict(base, exact95=.80), {"base": base})["accepted"])
+        self.assertTrue(decide(dict(base, exact50=.47, exact95=.748), {"base": base})["accepted"])
+        self.assertEqual([x["best"]["name"] for x in run_series(lambda *args: self.metrics(.6))], ["v2"])
+        scores = iter([.45, .5999998, .6])
+        steps = list(run_series(lambda *args: self.metrics(next(scores))))
+        self.assertFalse(steps[0]["target_met"])
+        self.assertTrue(steps[-1]["target_met"])
+        self.assertEqual(steps[-1]["best"]["name"], "control")
+        impaired = dict(self.metrics(.601), gender_0=.2)
+        steps = list(run_series(lambda name, *args: base if name == "v2" else impaired))
+        self.assertEqual(steps[-1]["next_base"], "v2")
+        self.assertEqual(steps[-1]["best"]["name"], "A")
+
+    def test_monitor_reads_only_complete_deployment_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            self.assertEqual(progress(p), {})
+            (p / "train.log").write_text("[S2 Ep05/18] step 300/390 | tot=1.12\n")
+            with (p / "metrics.jsonl").open("w") as f:
+                for epoch, value in [(2, .43), (4, .42)]:
+                    row = dict(epoch=epoch, deployment_scoring=SCORE, deployment={"exact_1283": {"mAP50": value}})
+                    f.write(json.dumps(row) + "\n")
+                f.write('{"epoch": 6')
+            status = progress(p)
+            self.assertEqual((status["epoch"], status["step"]), (5, 300))
+            self.assertEqual(status["latest"], dict(epoch=4, exact50=.42))
+            self.assertEqual(status["peak"], dict(epoch=2, exact50=.43))
+
+    def test_probe_does_not_modify_full_training_settings(self):
+        step = next(run_series(lambda *args: self.metrics(.42)))
+        selected = with_probe(step, {"0.25": {"scores": self.metrics(.61)}})
+        self.assertTrue(selected["target_met"])
+        self.assertFalse(step["target_met"])
+        self.assertEqual(selected["best"]["name"], "probe-0.25")
+        self.assertEqual(selected["next_base"], "v2")
+        self.assertEqual(selected["settings"], BASE)
 
     def test_rollback_no_warm_start_and_single_change(self):
         launched = {}
@@ -64,8 +103,9 @@ class TestSelection(unittest.TestCase):
         for prefix, denoms in (("age", [200, 20000, 1300, 842]), ("gender", [14000, 4000, 4342])):
             slices.update({f"{prefix}_{i}": dict(targets=n, recall=.8) for i, n in enumerate(denoms)})
         slices.update(archive_video=dict(targets=6334, recall=.7), archive_photo=dict(targets=16008, recall=.8))
-        raw = dict(images=20245, total_proposals=42116, species_431={"mAP50": .7},
-                   exact_1283={"targets": 22342, "mAP50": .44, "mAP50-95": .28, "wAP50": .68})
+        raw = dict(images=20245, total_proposals=42116, routed_to_stage2=42116, species_431={"mAP50": .7},
+                   exact_per_class=[dict(id=i, targets=1 if i else 22342-394, ap50=.4399998) for i in range(395)],
+                   exact_1283={"targets": 22342, "classes": 395, "mAP50": .44, "mAP50-95": .28, "wAP50": .68})
         op = dict(params=dict(conf_s1=.2, person_direct_conf=.45, theta_bg=.7, theta_person=.5, protect_person=True),
                   empty_domain=dict(images=8269, joint_fp_animal_imgs=170),
                   human_domain=dict(all_images=7917, joint_animal_imgs=28, joint_person_img_recall=.95),
@@ -74,6 +114,11 @@ class TestSelection(unittest.TestCase):
                       archive_animal_alpha100_ungated=raw,
                       archive_animal_alpha100_conf020_bg070_per050=dict(animal_boxes=dict(recall_at_iou50=slices)))
         self.assertEqual(summary(report)["exact95"], .28)
+        self.assertAlmostEqual(summary(report)["exact50"], .4399998, places=9)
+        raw["exact_per_class"][1]["id"] = 0
+        with self.assertRaisesRegex(ValueError, "breakdown"):
+            summary(report)
+        raw["exact_per_class"][1]["id"] = 1
         with self.assertRaises(ValueError):
             summary(dict(report, stage2_epoch=16))
         slices["gender_1"]["targets"] -= 1
@@ -83,6 +128,53 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
+    def test_conditional_head_leaves_species_distribution_intact(self):
+        from pbiomon_cascade_eval import compose_exact_scores
+
+        sp = np.array([.75, .25])
+        g, a = np.array([.5, .3, .2]), np.array([.4, .2, .2, .2])
+        sids, joint = np.array([0, 0, 1]), np.array([0, 5, 9])
+        valid = np.zeros((2, 12))
+        valid[sids, joint] = 1.
+        scores = compose_exact_scores(sp, g, a, valid, sids, joint,
+                                      head_logits=np.array([-1000., 1000., -999.]), head_weight=.5)
+        self.assertTrue(np.isfinite(scores).all())
+        np.testing.assert_allclose(np.bincount(sids, weights=scores), sp)
+        self.assertEqual(scores.argmax(), 1)
+
+    def test_probe_samples_captures_without_held_out_or_null_labels(self):
+        from pbiomon_stage2_probe import select_boxes
+
+        registry = [dict(id=0, name="x", species="x", gender="无法区分", age="成体"),
+                    dict(id=1, name="y", species="y", gender=None, age=None)]
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            index = folder / "index.gz"
+            manifest = folder / "manifest.jsonl.gz"
+            frames = [dict(image=str(i), split="train", group_id="clip" if i < 10 else str(i)) for i in range(12)]
+            held = dict(image="held", split="test", group_id="held")
+            (folder / "train.txt").write_text("".join(f"{r['image']}\n" for r in frames))
+
+            def write_rows(file, rows):
+                with gzip.open(file, "wt") as f:
+                    for r in rows:
+                        f.write(json.dumps(r) + "\n")
+
+            write_rows(manifest, frames + [held])
+            items = [dict(image=str(folder / str(i)), is_bg=False, norm_xywh=[.5]*4, sp_id=int(i == 11),
+                          g_id=0, a_id=int(i != 11)) for i in range(12)]
+            write_rows(index, items)
+            rows, missing = select_boxes(folder, index, registry, 2, 0)
+            self.assertEqual((len(rows), missing), (2, 1))
+            self.assertIn(items[10]["image"], {r["image"] for r in rows})
+            self.assertEqual(select_boxes(folder, index, registry, 2, 0)[0], rows)
+            write_rows(index, items + [dict(items[0], image=str(folder / "held"))])
+            with self.assertRaisesRegex(ValueError, "training animal"):
+                select_boxes(folder, index, registry, 2, 0)
+            write_rows(manifest, frames + [dict(held, group_id="clip")])
+            with self.assertRaisesRegex(ValueError, "capture split"):
+                select_boxes(folder, index, registry, 2, 0)
+
     def test_train_only_weighting_and_both_sampler_modes(self):
         from pbiomon_stage2_sampling import source_age_weights
         from pbiomon_train_stage2 import SpeciesCycles, sample_balanced_epoch_indices

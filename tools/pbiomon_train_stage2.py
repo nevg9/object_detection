@@ -616,7 +616,7 @@ def main():
     cycles = SpeciesCycles(pos_items, args.seed, weights) if args.species_cycles else None
     # Independent dropout and worker streams after initializing the same model.
     torch.manual_seed(args.seed + rank)
-    best_metric = best_deployment = -1.0
+    best_metric = best_deployment = best_exact50 = -1.0
     optimizer = None
     ddp_model = None
     phase_steps = 0
@@ -783,7 +783,11 @@ def main():
                     if improved:
                         best_deployment = deploy_score
                         torch.save(ckpt_payload, args.out / "best_deployment_stage2.pt")
-                    results.append(("Deployment", deploy, improved))
+                    improved50 = deploy["exact_1283"]["mAP50"] > best_exact50
+                    if improved50:
+                        best_exact50 = deploy["exact_1283"]["mAP50"]
+                        torch.save(ckpt_payload, args.out / "best_exact50_stage2.pt")
+                    results.append(("Deployment AP50", deploy, improved50))
                 if cycles is not None:
                     metrics["cumulative_unique_boxes"] = cycles.unique_boxes
                 for label, r, improved in results:

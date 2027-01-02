@@ -118,9 +118,18 @@ def species_prior_weights(schema, train_class_counts, power):
     return np.array([max(counts[str(i)], 1) ** power for i in range(schema["nc_sp"])])
 
 
-def compose_exact_scores(p_sp, p_g, p_a, valid, cls_to_sp, cls_to_ga, power=1.0):
+def compose_exact_scores(p_sp, p_g, p_a, valid, cls_to_sp, cls_to_ga, power=1.0, *,
+                         head_logits=None, head_weight=0.):
     """Rank legal tuples. Non-unit powers give ranking scores, not calibrated probabilities."""
     ga = (p_g[:, None] * p_a[None, :]).reshape(12)
+    if head_logits is not None:
+        # Geometrically pool within each species only. This cannot alter species or routing scores.
+        joint = (1. - head_weight) * np.log(np.maximum(ga[cls_to_ga], 1e-12)) + head_weight * head_logits
+        peaks = np.full(len(p_sp), -np.inf, dtype=np.float32)
+        np.maximum.at(peaks, cls_to_sp, joint)
+        joint = np.exp(joint - peaks[cls_to_sp])
+        conditional = joint / np.bincount(cls_to_sp, weights=joint, minlength=len(p_sp))[cls_to_sp]
+        return p_sp[cls_to_sp] * conditional ** power
     # Explicit 12-term reduction avoids spurious floating point warnings from some BLAS kernels.
     denom = np.maximum(np.einsum("sk,k->s", valid, ga), 1e-6)
     if power == 1.0:
@@ -470,6 +479,9 @@ def evaluate_cascade_records(
     species_prior_power: float = 0.0,
     attribute_score_power: float = 1.0,
     box_diagnostics: bool = False,
+    class_diagnostics: bool = False,
+    head_logits: dict[tuple[int, int], np.ndarray] | None = None,
+    head_weight: float = 0.,
 ) -> dict[str, Any]:
     """Compute Archive Exact-1283, Species-431, Buckets, and Attr@0.25 metrics on proposal records.
 
@@ -488,12 +500,15 @@ def evaluate_cascade_records(
     weights = species_prior_weights(schema, train_class_counts, species_prior_power)
     if not np.isfinite(attribute_score_power) or attribute_score_power <= 0:
         raise ValueError("attribute_score_power must be positive and finite")
+    if not 0 <= head_weight <= 1 or (head_logits is None) != (head_weight == 0):
+        raise ValueError("Expected paired head logits and a weight in (0, 1]")
 
     ex_tp_list, ex_conf_list, ex_pcls_list, ex_tcls_list = [], [], [], []
     sp_tp_list, sp_conf_list, sp_pcls_list, sp_tcls_list = [], [], [], []
     g_correct = g_labeled = a_correct = a_labeled = 0
     total_props = routed_props = 0
     diagnostic_rows = []
+    coverage = np.zeros((3, nc), dtype=np.int64) if class_diagnostics else None
 
     for img_idx, rec in enumerate(proposal_records):
         gts = rec.get("gts") or []
@@ -544,7 +559,9 @@ def evaluate_cascade_records(
 
                 # Exact-1283 composition
                 ex_score_vec = s_obj * compose_exact_scores(
-                    p_sp, p_g, p_a, sp_valid_ga, cls_to_sp, cls_to_ga, attribute_score_power
+                    p_sp, p_g, p_a, sp_valid_ga, cls_to_sp, cls_to_ga, attribute_score_power,
+                    head_logits=None if head_logits is None else head_logits[img_idx, prop_idx],
+                    head_weight=head_weight,
                 )
                 k_ex = min(top_k_exact, len(ex_score_vec))
                 top_ex_idx = np.argpartition(ex_score_vec, -k_ex)[-k_ex:]
@@ -599,6 +616,19 @@ def evaluate_cascade_records(
         ex_conf_list.append(es)
         ex_pcls_list.append(ec)
         ex_tcls_list.append(gt_ex)
+
+        if class_diagnostics and len(gt_ex):
+            # Existence of a covering candidate, before the one-to-one TP assignment.
+            props = np.asarray([p["xyxy"] for p in rec.get("proposals") or []], dtype=np.float32)
+            if len(props):
+                hit = (box_iou_matrix(gt_boxes, props) >= .5).any(axis=1)
+                np.add.at(coverage[0], gt_ex[hit], 1)
+            if len(ec):
+                overlaps = box_iou_matrix(gt_boxes, eb) >= .5
+                species = (overlaps & (gt_sp[:, None] == cls_to_sp[ec])).any(axis=1)
+                exact = (overlaps & (gt_ex[:, None] == ec)).any(axis=1)
+                np.add.at(coverage[1], gt_ex[species], 1)
+                np.add.at(coverage[2], gt_ex[exact], 1)
 
         if sp_boxes:
             order = np.argsort(sp_scores)[::-1]
@@ -699,6 +729,18 @@ def evaluate_cascade_records(
     }
     if box_diagnostics:
         report["animal_boxes"] = _diagnose_animal_boxes(proposal_records, diagnostic_rows, schema)
+    if class_diagnostics:
+        if stage2_preds is None or routed_props != total_props or (ex_pcls < 0).any():
+            raise ValueError("Per-class diagnostics require full Stage-2 predictions")
+        emitted = np.bincount(ex_pcls, minlength=nc)
+        matched = np.bincount(ex_pcls[ex_tp[:, 0]], minlength=nc)
+        report["exact_per_class"] = [
+            dict(id=int(c), train_images=int(train_class_counts.get(str(c), 0)),
+                 targets=int(nt_per_class[c]), covered=int(coverage[0, c]),
+                 species_emitted=int(coverage[1, c]), exact_emitted=int(coverage[2, c]),
+                 predictions=int(emitted[c]), matched50=int(matched[c]), ap50=float(ap))
+            for c, ap in zip(ap_idx, ap50_c)
+        ]
     return report
 
 
