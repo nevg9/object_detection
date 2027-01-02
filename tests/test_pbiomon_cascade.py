@@ -76,7 +76,7 @@ class TestPbiomonCascade(unittest.TestCase):
         schema = build_attribute_schema(_mini_registry())
         prop = dict(xyxy=[0, 0, 20, 20], conf=0.9)
         gt = dict(xyxy=prop["xyxy"], sp_id=0, g_id=0, a_id=3)
-        row = dict(proposals=[{**prop, "conf": 0.1}, prop], gts=[gt])
+        row = dict(proposals=[{**prop, "conf": 0.1}, prop], gts=[gt], origin="archive_video")
         records = [row, {**row, "proposals": []}, {**row, "gts": [{**gt, "g_id": 1}]}]
         # The low-confidence duplicate must not repair the higher-ranked prediction.
         result = _diagnose_animal_boxes(records, [[(0.1, 3), (0.9, 1)], [], [(0.1, 1), (0.9, 3)]], schema)
@@ -85,6 +85,10 @@ class TestPbiomonCascade(unittest.TestCase):
             targets=3, matched=2, wrong_species=0, gender_only=1, age_only=0, both_attributes=1,
             exact=0, unknown_to_known_gender=1, known_to_unknown_gender=1,
         ))
+        recall = result["recall_at_iou50"]
+        self.assertEqual(recall["gender_0"], dict(targets=2, correct=0, recall=0.))
+        self.assertEqual(recall["age_3"], dict(targets=3, correct=1, recall=1/3))
+        self.assertEqual(recall["archive_video"], dict(targets=3, correct=0, recall=0.))
 
     def test_training_prior_and_conditional_attribute_scores(self):
         from pbiomon_attr_head import build_attribute_schema

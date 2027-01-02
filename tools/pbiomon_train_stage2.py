@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import time
 from typing import Any
 
@@ -44,6 +45,7 @@ from pbiomon_stage2_model import (
     Stage2MultiTaskLoss,
     build_stage2_from_registry,
 )
+from pbiomon_stage2_sampling import source_age_weights, weighted_draws
 
 DEPLOYMENT_SCORING = dict(alpha=1.0, beta=0.0, species_prior_power=0.5, attribute_score_power=0.65)
 
@@ -164,6 +166,7 @@ def sample_balanced_epoch_indices(
     epoch: int,
     person_items: list[dict[str, Any]] | None = None,
     person_ratio: float = 0.0,
+    replacement_weights: np.ndarray | None = None,
 ) -> list[tuple[int, int]]:
     """Build deterministic SQRT species-balanced epoch sample list of (pool_id, item_index).
 
@@ -201,21 +204,34 @@ def sample_balanced_epoch_indices(
             epoch_list.append((2, int(pi)))
 
     rng.shuffle(epoch_list)
+    if replacement_weights is not None:
+        weighted_draws(epoch_list, by_sp, pos_items, replacement_weights, seed, epoch)
     return epoch_list
 
 
 class SpeciesCycles:
     """Replace only animal draws, preserving every species slot and both negative pools."""
 
-    def __init__(self, pos_items: list[dict[str, Any]], seed: int):
+    def __init__(self, pos_items: list[dict[str, Any]], seed: int, weights: np.ndarray | None = None):
         self.species = np.array([item["sp_id"] for item in pos_items], dtype=np.int64)
         pools = defaultdict(list)
         for index, sp in enumerate(self.species):
             pools[int(sp)].append(index)
         self.rng = np.random.default_rng(seed)
-        self.pools = {sp: self.rng.permutation(pools[sp]) for sp in sorted(pools)}
+        self.weights = weights
+        self.pools = {sp: np.asarray(pools[sp]) for sp in sorted(pools)}
+        for pool in self.pools.values():
+            self._shuffle(pool)
         self.offset = defaultdict(int)
         self.draws = defaultdict(int)
+
+    def _shuffle(self, pool):
+        if self.weights is None:
+            self.rng.shuffle(pool)
+        else:
+            # An exponential race gives weighted ordering without replacement.
+            keys = self.rng.exponential(size=len(pool)) / self.weights[pool]
+            pool[:] = pool[np.argsort(keys)]
 
     @property
     def unique_boxes(self) -> int:
@@ -234,7 +250,7 @@ class SpeciesCycles:
             pool = self.pools[sp]
             cursor = self.offset[sp]
             if cursor == len(pool):
-                self.rng.shuffle(pool)
+                self._shuffle(pool)
                 cursor = 0
             result[i] = (0, int(pool[cursor]))
             self.offset[sp] = cursor + 1
@@ -409,6 +425,11 @@ def main():
     parser.add_argument("--sqrt-power", type=float, default=0.5)
     parser.add_argument("--species-cycles", action="store_true",
                         help="Shuffle each species without replacement across epochs before rank sharding")
+    parser.add_argument("--source-age-sampling", action="store_true",
+                        help="Use bounded source/age/capture weights within each species")
+    parser.add_argument("--gender-known-weight", type=float, default=0.35)
+    parser.add_argument("--age-known-weight", type=float, default=0.35)
+    parser.add_argument("--joint-weight", type=float, default=0.0)
     parser.add_argument("--score-deployment", action="store_true",
                         help="Also score the same predictions with the fixed single-pass Cascade v2 settings")
     parser.add_argument("--batch-per-gpu", type=int, default=64)
@@ -426,6 +447,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
+    # Seed the random heads as well as the sampler. DDP replicas must start alike.
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -450,10 +475,17 @@ def main():
         t0 = time.time()
         pos_items = build_or_load_train_box_index(args.frozen, box_cache, registry)
         print(f"[stage2] Indexed {len(pos_items)} positive train boxes in {time.time()-t0:.1f}s", flush=True)
+        if args.source_age_sampling:
+            np.save(args.out / "source_age_weights.npy", source_age_weights(pos_items, args.frozen))
     if is_ddp:
         dist.barrier()
     if not leader:
         pos_items = build_or_load_train_box_index(args.frozen, box_cache, registry)
+    weights = None
+    if args.source_age_sampling:
+        weights = np.load(args.out / "source_age_weights.npy", mmap_mode="r", allow_pickle=False)
+        if weights.shape != (len(pos_items),):
+            raise ValueError("Strata and training box index sizes differ")
     neg_items = load_hard_negatives(args.hard_negatives, bg_class_id=schema["nc_sp"])
     person_items = load_person_crops(args.person_crops, person_class_id=schema["nc_sp"] + 1)
     num_extra_classes = 2 if person_items else 1
@@ -522,6 +554,11 @@ def main():
         model,
         logit_adj_tau=args.logit_adj_tau,
         label_smoothing=args.label_smoothing,
+        gender_known_weight=args.gender_known_weight,
+        age_known_weight=args.age_known_weight,
+        joint_weight=args.joint_weight,
+        # Explicit "无法区分" remains a legal label. Nulls are not supervised jointly.
+        annotated_classes=[bool(r.get("gender") and r.get("age")) for r in registry],
     )
 
     archive_records = read_jsonl_gz(args.archive_proposals) if (leader and args.archive_proposals and args.archive_proposals.is_file()) else None
@@ -564,6 +601,11 @@ def main():
         "num_extra_classes": num_extra_classes,
         "sqrt_power": args.sqrt_power,
         "species_cycles": args.species_cycles,
+        "source_age_sampling": args.source_age_sampling,
+        "gender_known_weight": args.gender_known_weight,
+        "age_known_weight": args.age_known_weight,
+        "joint_weight": args.joint_weight,
+        "model_seed": args.seed,
         "sampling_seed": args.seed,
         "deployment_scoring": DEPLOYMENT_SCORING if args.score_deployment else None,
         "logit_adj_tau": args.logit_adj_tau,
@@ -571,7 +613,9 @@ def main():
         "dropout": args.dropout,
     }
 
-    cycles = SpeciesCycles(pos_items, args.seed) if args.species_cycles else None
+    cycles = SpeciesCycles(pos_items, args.seed, weights) if args.species_cycles else None
+    # Independent dropout and worker streams after initializing the same model.
+    torch.manual_seed(args.seed + rank)
     best_metric = best_deployment = -1.0
     optimizer = None
     ddp_model = None
@@ -612,6 +656,7 @@ def main():
             epoch=epoch,
             person_items=person_items,
             person_ratio=args.person_ratio if person_items else 0.0,
+            replacement_weights=weights if cycles is None else None,
         )
         if cycles is not None:
             full_indices = cycles.apply(full_indices, args.batch_per_gpu * world_size)
@@ -676,11 +721,12 @@ def main():
                 elapsed = time.time() - ep_t0
                 rate = (n_steps * args.batch_per_gpu * world_size) / max(elapsed, 1e-3)
                 lrs = "/".join(f"{g['lr']:.1e}" for g in optimizer.param_groups[:2])
+                joint_msg = f" joint={loss_sums['loss_joint']/n_steps:.4f}" if args.joint_weight else ""
                 print(
                     f"[S2 Ep{epoch:02d}/{args.epochs}] step {step_idx+1}/{len(loader)} | "
                     f"tot={loss_sums['loss_total']/n_steps:.4f} sp={loss_sums['loss_sp']/n_steps:.4f} "
                     f"g={loss_sums['loss_g']/n_steps:.4f} a={loss_sums['loss_a']/n_steps:.4f} | "
-                    f"lr={lrs} | speed={rate:.0f} crops/s",
+                    f"lr={lrs} | speed={rate:.0f} crops/s{joint_msg}",
                     flush=True,
                 )
 

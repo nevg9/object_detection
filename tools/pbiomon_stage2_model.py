@@ -282,6 +282,28 @@ class Stage2CascadeClassifier(nn.Module):
         return p_sp_norm[:, self.cls_to_sp] * ga[:, self.cls_to_ga]
 
 
+def _log_attribute_probs(logits: torch.Tensor) -> torch.Tensor:
+    """Log probabilities of [unknown, known class 1, ...], stable even in the tails."""
+    known = logits[:, :1]
+    return torch.cat((F.logsigmoid(-known), F.logsigmoid(known) + F.log_softmax(logits[:, 1:], dim=1)), dim=1)
+
+
+def exact_label_nll(sp_logits, gender_logits, age_logits, sp, g, a, valid_ga, supervised_ga):
+    """NLL of the normalized legal tuple, conditional on the crop being an animal."""
+    ga = 4 * g + a
+    keep = supervised_ga[sp, ga]
+    if not keep.any():
+        return sp_logits.sum() * 0.0
+    sp, ga = sp[keep], ga[keep]
+    gender = _log_attribute_probs(gender_logits[keep])
+    age = _log_attribute_probs(age_logits[keep])
+    joint = (gender[:, :, None] + age[:, None, :]).flatten(1)
+    legal = joint.masked_fill(~valid_ga[sp].bool(), -torch.inf)
+    log_ga = F.log_softmax(legal, dim=1).gather(1, ga[:, None])
+    log_sp = F.log_softmax(sp_logits[keep, :valid_ga.shape[0]], dim=1).gather(1, sp[:, None])
+    return -(log_sp + log_ga).mean()
+
+
 class Stage2MultiTaskLoss(nn.Module):
     """Logit-adjusted Species+BG CE + masked Gender/Age attribute loss."""
 
@@ -294,6 +316,10 @@ class Stage2MultiTaskLoss(nn.Module):
         gender_weight: float = 0.5,
         age_weight: float = 0.5,
         known_weight: float = 0.35,
+        gender_known_weight: float | None = None,
+        age_known_weight: float | None = None,
+        joint_weight: float = 0.0,
+        annotated_classes: list[bool] | None = None,
     ):
         super().__init__()
         self.model = model
@@ -301,7 +327,20 @@ class Stage2MultiTaskLoss(nn.Module):
         self.label_smoothing = float(label_smoothing)
         self.gender_weight = float(gender_weight)
         self.age_weight = float(age_weight)
-        self.known_weight = float(known_weight)
+        self.gender_known_weight = float(known_weight if gender_known_weight is None else gender_known_weight)
+        self.age_known_weight = float(known_weight if age_known_weight is None else age_known_weight)
+        self.joint_weight = float(joint_weight)
+        if any(not math.isfinite(v) or v < 0 for v in
+               (self.gender_known_weight, self.age_known_weight, self.joint_weight)):
+            raise ValueError("Attribute and joint loss weights must be finite and nonnegative")
+        if self.joint_weight:
+            if annotated_classes is None or len(annotated_classes) != len(model.cls_to_sp):
+                raise ValueError("Joint loss requires an explicit annotation mask for every class")
+            mask = torch.zeros_like(model.sp_valid_ga, dtype=torch.bool)
+            mask[model.cls_to_sp, model.cls_to_ga] = torch.as_tensor(
+                annotated_classes, dtype=torch.bool, device=mask.device
+            )
+            self.register_buffer("supervised_ga", mask, persistent=False)
 
     def forward(
         self,
@@ -326,6 +365,7 @@ class Stage2MultiTaskLoss(nn.Module):
         pos_mask = target_sp < self.model.nc_sp
         loss_g = torch.zeros((), device=sp_logits.device, dtype=torch.float32)
         loss_a = torch.zeros((), device=sp_logits.device, dtype=torch.float32)
+        loss_joint = sp_logits.new_zeros(())
 
         if pos_mask.any():
             pos_sp = target_sp[pos_mask]
@@ -341,7 +381,7 @@ class Stage2MultiTaskLoss(nn.Module):
                 )
             mgk = self.model.sp_has_gender.to(sp_logits.device)[pos_sp]
             if mgk.any():
-                loss_g = loss_g + self.known_weight * F.binary_cross_entropy_with_logits(
+                loss_g = loss_g + self.gender_known_weight * F.binary_cross_entropy_with_logits(
                     pg[mgk, 0], (pos_g[mgk] > 0).float()
                 )
 
@@ -353,16 +393,25 @@ class Stage2MultiTaskLoss(nn.Module):
                 )
             mak = self.model.sp_has_age.to(sp_logits.device)[pos_sp]
             if mak.any():
-                loss_a = loss_a + self.known_weight * F.binary_cross_entropy_with_logits(
+                loss_a = loss_a + self.age_known_weight * F.binary_cross_entropy_with_logits(
                     pa[mak, 0], (pos_a[mak] > 0).float()
                 )
 
+            if self.joint_weight:
+                loss_joint = exact_label_nll(
+                    sp_logits[pos_mask], pg, pa, pos_sp, pos_g, pos_a,
+                    self.model.sp_valid_ga, self.supervised_ga,
+                )
+
         total = loss_sp + self.gender_weight * loss_g + self.age_weight * loss_a + zero_touch
+        if self.joint_weight:
+            total = total + self.joint_weight * loss_joint
         metrics = {
             "loss_total": float(total.detach().item()),
             "loss_sp": float(loss_sp.detach().item()),
             "loss_g": float(loss_g.detach().item()),
             "loss_a": float(loss_a.detach().item()),
+            "loss_joint": float(loss_joint.detach().item()),
         }
         return total, metrics
 

@@ -391,6 +391,16 @@ def _diagnose_animal_boxes(records, predictions, schema):
 
     counts = dict(targets=0, matched=0, wrong_species=0, gender_only=0, age_only=0,
                   both_attributes=0, exact=0, unknown_to_known_gender=0, known_to_unknown_gender=0)
+    # The denominator includes detector misses and wrong species. This prevents
+    # aggressive rejection of difficult cases from inflating recall.
+    slices = {}
+
+    def groups(rec, gt):
+        yield f"gender_{gt['g_id']}"
+        yield f"age_{gt['a_id']}"
+        if rec.get("origin"):
+            yield rec["origin"]
+
     detector, fused = [], []
     for rec, scores in zip(records, predictions, strict=True):
         props, gt = rec["proposals"], rec["gts"]
@@ -404,6 +414,9 @@ def _diagnose_animal_boxes(records, predictions, schema):
         detector.append(dict(gts=boxes, preds=det))
         fused.append(dict(gts=boxes, preds=obj))
         counts["targets"] += len(gt)
+        for target in gt:
+            for name in groups(rec, target):
+                slices.setdefault(name, {"targets": 0, "correct": 0})["targets"] += 1
         if not props or not gt:
             continue
         ious = box_iou_matrix(np.array([t["xyxy"] for t in gt], dtype=np.float32),
@@ -422,17 +435,22 @@ def _diagnose_animal_boxes(records, predictions, schema):
             gender = schema["cls_to_g"][cid]
             wrong_g = gender != target["g_id"]
             wrong_a = schema["cls_to_a"][cid] != target["a_id"]
+            for name, correct in zip(groups(rec, target), (not wrong_g, not wrong_a, not (wrong_g or wrong_a))):
+                slices[name]["correct"] += int(correct)
             if wrong_g:
                 counts["unknown_to_known_gender"] += int(target["g_id"] == 0)
                 counts["known_to_unknown_gender"] += int(gender == 0)
                 counts["both_attributes" if wrong_a else "gender_only"] += 1
             else:
                 counts["age_only" if wrong_a else "exact"] += 1
+    for item in slices.values():
+        item["recall"] = item["correct"] / item["targets"]
     iou50 = IOU_THRESHOLDS[:1]
     return {
         "detector_ap50": _match_ap_per_class(detector, 0, iou50)["ap50"],
         "fused_objectness_ap50": _match_ap_per_class(fused, 0, iou50)["ap50"],
         "top1_at_iou50": counts,
+        "recall_at_iou50": slices,
     }
 
 

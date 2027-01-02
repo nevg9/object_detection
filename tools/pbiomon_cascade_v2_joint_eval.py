@@ -9,6 +9,7 @@ thresholded image and box metrics. IR is a grayscale heuristic.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,22 @@ from pbiomon_train_stage1_v2 import (
     _match_ap_per_class,
     _predict_list_sharded,
 )
+
+
+def attach_archive_origins(frozen: Path, archive_rows):
+    origins = {}
+    with gzip.open(frozen / "manifest.jsonl.gz", "rt", encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["split"] == "test" and row["origin"] in ("archive_photo", "archive_video"):
+                key = frozen / row["image"]
+                if key in origins:
+                    raise ValueError(f"Duplicate Archive frame: {key}")
+                origins[key] = row["origin"]
+    if set(origins) != {Path(r["image"]) for r in archive_rows} or len(origins) != len(archive_rows):
+        raise ValueError("Archive proposal images differ from held-out manifest entries")
+    for row in archive_rows:
+        row["origin"] = origins[Path(row["image"])]
 
 
 @torch.no_grad()
@@ -363,6 +380,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--save-props-dir", type=Path, default=None)
     parser.add_argument("--protect-person", action="store_true", help="Keep Stage-1 person detections above the cutoff")
+    parser.add_argument("--by-origin", action="store_true", help="Report photo and video top-1 exact recall separately")
     parser.add_argument("--reuse-props", action="store_true", help="Explicitly reuse matching saved empty and human predictions")
     parser.add_argument("--species-prior-power", type=float, default=0.0)
     parser.add_argument("--attribute-score-power", type=float, default=1.0)
@@ -437,6 +455,8 @@ def main():
     schema = build_attribute_schema(registry)
     train_counts = json.loads((args.frozen / "class-counts.json").read_bytes())["train"]["images"]
     archive_rows = read_jsonl_gz(args.archive_proposals)
+    if args.by_origin:
+        attach_archive_origins(args.frozen, archive_rows)
     human_labeled_set = {str(p) for p in _load_image_list(ds_dir / "val_human_labeled.txt")}
 
     for rows, filename in ((empty_rows, "val_empty.txt"), (human_rows, "val_human_all.txt")):
