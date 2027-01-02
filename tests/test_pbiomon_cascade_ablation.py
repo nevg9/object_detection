@@ -128,6 +128,31 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
+    def test_neighbor_prior_pools_only_the_same_species_and_age(self):
+        from pbiomon_stage2_probe import neighbor_prior
+        s = dict(cls_to_sp=[0, 0, 0, 1], cls_to_a=[1, 1, 2, 1])
+        boxes = {"0": 60, "1": 30, "2": 5, "3": 1000}
+        age = neighbor_prior(s, boxes, "age")
+        exact = neighbor_prior(s, boxes, "exact")
+        np.testing.assert_allclose(age, np.log([95, 95, 10, 1005]))
+        np.testing.assert_allclose(exact, np.log([65, 35, 10, 1005]))
+        np.testing.assert_allclose(neighbor_prior(s, boxes, "mixed"), (age + exact)/2, rtol=1e-6)
+
+    def test_neighbors_compare_classes_in_one_species_only(self):
+        from pbiomon_stage2_probe import neighbor_evidence
+
+        labels = np.repeat([0, 1, 2, 3], [30, 30, 100, 1])
+        species = np.array([0, 0, 1, 2])
+        bank = torch.tensor([[1., 0.], [0., 1.], [1., 0.], [1., 0.]])[labels]
+        queries = torch.tensor([[1., 0.], [0., 1.], [1., 0.]])
+        p = np.array([[.7, .2, .1], [.7, .2, .1], [.09, .81, .1]])
+        output = list(neighbor_evidence(bank, labels, queries, species, p))
+        self.assertEqual([c for _, c, _ in output], [0, 1])
+        for idx, c, vote in output:
+            np.testing.assert_array_equal(idx, [0, 1])
+            self.assertAlmostEqual(vote[c], np.log(.35 + .65 / .5), places=5)
+            self.assertEqual(vote[1-c], -1.)
+
     def test_prior_correction_uses_training_frequencies_and_applies_species_prior_once(self):
         from pbiomon_stage2_probe import adjust_head_prior
 

@@ -448,6 +448,9 @@ def main():
     parser.add_argument("--head-prior-power", type=float, default=0.)
     parser.add_argument("--head-species-weight", type=float, default=0.)
     parser.add_argument("--head-support", type=float, default=0.)
+    parser.add_argument("--train-features", type=Path, help="Training shards for the optional neighbor lookup")
+    parser.add_argument("--neighbor-weight", type=float, default=0.)
+    parser.add_argument("--neighbor-prior", choices=["age", "exact", "mixed"])
     parser.add_argument("--archive-cache", type=Path,
                         help="Save held-out features and probabilities for offline scoring, never for fitting")
     parser.add_argument("--reuse-props", action="store_true", help="Explicitly reuse matching saved empty and human predictions")
@@ -459,6 +462,9 @@ def main():
         parser.error("Provide --exact-head and a positive --head-weight together")
     if (args.head_prior_power or args.head_species_weight or args.head_support) and not args.exact_head:
         parser.error("Prior correction or species pooling requires --exact-head")
+    if (bool(args.train_features) != bool(args.neighbor_weight) or (args.train_features and not args.exact_head)
+            or (args.neighbor_prior and not args.train_features)):
+        parser.error("Neighbor scoring requires --train-features, --neighbor-weight and --exact-head")
     if args.reuse_props and not args.save_props_dir:
         parser.error("--reuse-props requires --save-props-dir")
     if not 0.0 <= args.alpha <= 1.0:
@@ -627,15 +633,22 @@ def main():
     }
     logits = None
     if args.exact_head:
-        from pbiomon_stage2_probe import calibrate_head, exact_logits
+        from pbiomon_stage2_probe import add_neighbors, calibrate_head, exact_logits
 
-        logits = exact_logits(args.exact_head, np.concatenate(features), list(archive_s2),
+        vectors = np.concatenate(features)
+        features.clear()
+        logits = exact_logits(args.exact_head, vectors, list(archive_s2),
                               checksum(args.stage2_ckpt), args.frozen, predictions=archive_s2)
         logits, archive_s2 = calibrate_head(args.exact_head, args.frozen, logits, archive_s2, schema, scoring,
                                             args.head_prior_power, args.head_species_weight, args.head_support)
         report["exact_head"] = dict(path=str(args.exact_head), sha256=checksum(args.exact_head),
                                     weight=args.head_weight, prior_power=args.head_prior_power,
                                     species_weight=args.head_species_weight, support=args.head_support)
+        if args.train_features:
+            logits = add_neighbors(args.exact_head, args.train_features, args.frozen, vectors, list(archive_s2),
+                                   logits, archive_s2, schema, scoring, args.neighbor_weight, args.neighbor_prior)
+            report["exact_head"].update(neighbor_weight=args.neighbor_weight, neighbor_prior=args.neighbor_prior,
+                                        train_features=str(args.train_features))
     evaluate_animal_domain(report, archive_rows, archive_s2, schema, train_counts, scoring,
                            logits=logits, weight=args.head_weight)
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
