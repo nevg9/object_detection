@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from pbiomon_legacy_partitions import emit
-from pbiomon_repack_canonical_dataset import repack_dataset
+from pbiomon_repack_canonical_dataset import plan_split, repack_dataset
 from pbiomon_species_canonical import (
     DEFAULT_CANONICAL_CONFIG,
     build_canonical_registry,
@@ -212,6 +212,23 @@ class CanonicalSpeciesRulesTests(unittest.TestCase):
             )
             self.assertTrue(data_yaml.is_file())
             self.assertEqual(split_sizes, receipt["split_sizes"])
+            # A dry run on the output must agree with the materialized split,
+            # leave the freeze untouched and refuse subsequent label tampering.
+            plan_dir = root / "candidate"
+            plan_dir.mkdir()
+            args.source_frozen = out
+            plan = plan_split(args, plan_dir)
+            self.assertEqual(plan["status"], "plan_only")
+            self.assertEqual(plan["image_transitions"], {"train_to_train": 30, "test_to_test": 3})
+            self.assertEqual(plan["files"]["candidate-counts.json"],
+                             receipt["files"]["metadata/source-split-summary.json"])
+            self.assertFalse((plan_dir / "train.txt").exists())
+            self.assertEqual(receipt["files"]["manifest.jsonl.gz"], checksum(out / "manifest.jsonl.gz"))
+            label = next((out / "labels/train").glob("*.txt"))
+            label.chmod(0o600)
+            label.write_text("0 0.1 0.1 0.1 0.1\n")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                plan_split(args, plan_dir)
 
     def test_preserve_legacy_head_with_explicit_mapping(self):
         try:

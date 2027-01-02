@@ -16,7 +16,8 @@ import tempfile
 
 from pbiomon_classes import load_registry
 from pbiomon_legacy_partitions import emit, records
-from pbiomon_small_class_split import DEFAULT_MAX_TEST_RATIO, Group, choose_test_groups
+from pbiomon_small_class_split import DEFAULT_MAX_TEST_RATIO
+from pbiomon_source_split import Capture, choose_source_groups, split_counts
 from pbiomon_species_canonical import (
     DEFAULT_CANONICAL_CONFIG,
     build_canonical_registry,
@@ -26,7 +27,10 @@ from pbiomon_train import check_file, checksum, local_child, write_json
 
 
 class _ConnectedGroups:
-    def __init__(self):
+    def __init__(self, regression_shas):
+        self.regression_shas = regression_shas
+        self.captures = defaultdict(Capture)
+        self.locked = set()
         self.parents = {}
         self.owners = {}
 
@@ -43,14 +47,44 @@ class _ConnectedGroups:
             if prev != node:
                 self.parents[self.root(node)] = self.root(prev)
 
+    def add_frame(self, row, labels):
+        origin = row["origin"]
+        node = ("legacy" if origin == "legacy" else "archive", row["group_id"])
+        identities = [(field, row[field]) for field in (
+            "original_sha256", "reference_jpeg_sha256", "capture_link_group", "displayed_rgb_sha256",
+            "resource_key",
+        ) if row.get(field)]
+        self.add(node, identities)
+        self.captures[node].add_frame(origin, labels)
+        if origin == "legacy" and row["original_sha256"] in self.regression_shas:
+            self.locked.add(node)
+        return node
+
+    def connected(self):
+        groups = defaultdict(Capture)
+        for node, group in self.captures.items():
+            groups[self.root(node)].merge(group)
+        blocked = {self.root(node) for node in self.locked}
+        blocked.update(k for k, g in groups.items() if "legacy" in g.origins and len(g.origins) > 1)
+        return groups, blocked
+
+
+def _regression_shas(path):
+    if path is None:
+        return set()
+    return {row["sha256"] for row in records(path, compressed=path.suffix == ".gz")}
+
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
-def _parse_yolo_label(path: Path):
+def _parse_yolo_label(path: Path, expected_sha=None):
     rows = []
-    raw = path.read_text(encoding="ascii")
+    data = path.read_bytes()
+    if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+        raise ValueError(f"Label digest mismatch: {path}")
+    raw = data.decode("ascii")
     for line in raw.splitlines():
         line = line.strip()
         if not line:
@@ -60,6 +94,58 @@ def _parse_yolo_label(path: Path):
             raise ValueError(f"Malformed YOLO label line in {path}: {line!r}")
         rows.append((int(parts[0]), parts[1], parts[2], parts[3], parts[4]))
     return rows
+
+
+def plan_split(args, stage: Path):
+    """Replay a canonical freeze without copying media or writing training lists."""
+    root = args.source_frozen.resolve()
+    receipt = json.loads((root / "receipt.json").read_bytes())
+    if receipt.get("status") != "frozen" or "canonical_taxonomy" not in receipt:
+        raise ValueError("Planning requires a canonical frozen dataset")
+    classes, _, _ = load_registry(check_file(root / "classes.json", receipt["files"]["classes.json"]))
+    labels = [(r["species"], r["gender"], r["age"]) for r in classes]
+    graph = _ConnectedGroups(_regression_shas(args.legacy_regression))
+    original = {}
+    manifest = check_file(root / "manifest.jsonl.gz", receipt["files"]["manifest.jsonl.gz"])
+    for row in records(manifest):
+        boxes = _parse_yolo_label(local_child(root, row["label"]), row["label_sha256"])
+        ids = [box[0] for box in boxes]
+        if set(ids) != set(row["class_ids"]) or any(i < 0 or i >= len(labels) for i in ids):
+            raise ValueError(f"Manifest/label class mismatch: {row['key']}")
+        node = graph.add_frame(row, (labels[i] for i in ids))
+        if row["split"] not in ("train", "test") or original.setdefault(node, row["split"]) != row["split"]:
+            raise ValueError("Invalid or split capture in source manifest")
+    groups, blocked = graph.connected()
+    if len(blocked) < receipt["split_report"]["train_exposure_blocked_groups"]:
+        raise ValueError("Missing original blocked groups. Supply the original --legacy-regression file")
+    prior = {graph.root(node) for node, split in original.items() if split == "test"}
+    if prior & blocked or any(graph.root(n) in prior for n, split in original.items() if split == "train"):
+        raise ValueError("The source test split includes blocked or linked training captures")
+    selected, report, rows = choose_source_groups(groups, blocked, max_test_ratio=args.max_test_ratio)
+    moved = Counter()
+    with gzip.open(stage / "groups.jsonl.gz", "wt", encoding="utf-8") as stream:
+        for node, before in sorted(original.items()):
+            parent = graph.root(node)
+            after = "test" if parent in selected else "train"
+            moved[f"{before}_to_{after}"] += sum(graph.captures[node].origins.values())
+            emit(stream, {"node": node, "connected_group": parent, "original": before,
+                          "candidate": after, "blocked": parent in blocked})
+    for split, size in receipt["split_sizes"].items():
+        if moved[f"{split}_to_train"] + moved[f"{split}_to_test"] != size:
+            raise ValueError("Source split sizes do not match the frozen receipt")
+    write_json(stage / "original-counts.json", split_counts(groups, prior))
+    write_json(stage / "candidate-counts.json", rows)
+    report.pop("class_counts")
+    plan = {
+        "status": "plan_only", "source_receipt_sha256": checksum(root / "receipt.json"),
+        "legacy_regression_sha256": checksum(args.legacy_regression) if args.legacy_regression else None,
+        "image_transitions": dict(moved), "split_report": report,
+        "independent_of_source_training": moved["train_to_test"] == 0,
+        "files": {name: checksum(stage / name) for name in
+                  ("original-counts.json", "candidate-counts.json", "groups.jsonl.gz")},
+    }
+    write_json(stage / "plan.json", plan)
+    return plan
 
 
 def repack_dataset(args, stage: Path):
@@ -81,11 +167,6 @@ def repack_dataset(args, stage: Path):
     legacy_registry, _, _ = load_registry(args.legacy_registry.resolve())
     rules = load_canonical_rules(args.canonical_config)
 
-    legacy_regression_shas = set()
-    if args.legacy_regression is not None:
-        for row in records(args.legacy_regression, compressed=args.legacy_regression.suffix == ".gz"):
-            legacy_regression_shas.add(row["sha256"])
-
     # Pass 1: Read all manifest rows & labels, apply canonical species resolution,
     # and collect observed canonical classes + legacy per-class counts.
     samples = []
@@ -96,7 +177,6 @@ def repack_dataset(args, stage: Path):
     remap_stats = Counter()
 
     for row in records(source_manifest_path):
-        old_split = row["split"]
         origin = row["origin"]
         old_image_rel = row["image"].lstrip("./")
         old_label_rel = row["label"].lstrip("./")
@@ -105,7 +185,7 @@ def repack_dataset(args, stage: Path):
         if not old_image_path.is_file() or not old_label_path.is_file():
             raise ValueError(f"Missing media or label in source frozen dataset: {row['key']}")
 
-        label_rows = _parse_yolo_label(old_label_path)
+        label_rows = _parse_yolo_label(old_label_path, row.get("label_sha256"))
         source_name = row.get("source_media") or row.get("key")
 
         # Preserve verified empty background images as-is.
@@ -114,7 +194,6 @@ def repack_dataset(args, stage: Path):
                 "row": row,
                 "image_path": old_image_path,
                 "boxes": [],
-                "class_keys": set(),
             })
             remap_stats[f"kept_background:{origin}"] += 1
             continue
@@ -153,8 +232,7 @@ def repack_dataset(args, stage: Path):
         samples.append({
             "row": row,
             "image_path": old_image_path,
-            "boxes": remapped_boxes,
-            "class_keys": {box[0] for box in remapped_boxes},
+            "boxes": list(dict.fromkeys(remapped_boxes)),
         })
 
     # Pass 2: Build compact canonical class registry with Strategy-A legacy weight mapping.
@@ -167,77 +245,13 @@ def repack_dataset(args, stage: Path):
     )
 
     # Pass 3: Reconstruct anti-leakage connected capture groups and run anti-inversion 90/10 split.
-    graph = _ConnectedGroups()
-    group_counts = defaultdict(Counter)
-    group_classes = defaultdict(Counter)
-    locked = set()
-    sample_nodes = []
-    origin_totals = Counter()
-
-    for sample in samples:
-        row = sample["row"]
-        origin = row["origin"]
-        origin_totals[origin] += 1
-        node = ("legacy", row["group_id"]) if origin == "legacy" else ("archive", row["group_id"])
-        sample_nodes.append(node)
-        idents = [("original", row["original_sha256"])]
-        if row.get("reference_jpeg_sha256"):
-            idents.append(("reference_jpeg", row["reference_jpeg_sha256"]))
-        if row.get("capture_link_group"):
-            idents.append(("capture_link", row["capture_link_group"]))
-        if row.get("displayed_rgb_sha256"):
-            idents.append(("displayed_photo", row["displayed_rgb_sha256"]))
-        graph.add(node, idents)
-        group_counts[node][origin] += 1
-        group_classes[node].update(sample["class_keys"])
-        if origin == "legacy" and row["original_sha256"] in legacy_regression_shas:
-            locked.add(node)
-
-    merged_counts = defaultdict(Counter)
-    merged_classes = defaultdict(Counter)
-    for node in group_counts:
-        root = graph.root(node)
-        merged_counts[root].update(group_counts[node])
-        merged_classes[root].update(group_classes[node])
-
-    blocked = {graph.root(node) for node in locked}
-    # Groups spanning legacy and archive stay in train to prevent any cross-library leakage.
-    blocked.update(
-        root for root, cnt in merged_counts.items()
-        if "legacy" in cnt and ("archive_photo" in cnt or "archive_video" in cnt)
-    )
-
-    cohorts = {}
-    for root, cnt in merged_counts.items():
-        if root in blocked:
-            continue
-        if "legacy" in cnt:
-            cohorts[root] = "legacy"
-        elif cnt["archive_video"] >= cnt["archive_photo"]:
-            cohorts[root] = "archive_video"
-        else:
-            cohorts[root] = "archive_photo"
-
-    groups = {root: Group(sum(cnt.values()), merged_classes[root]) for root, cnt in merged_counts.items()}
-    total_images = sum(g.images for g in groups.values())
-    budget = total_images // 10
-    legacy_budget = origin_totals["legacy"] // 10
-    video_budget = origin_totals["archive_video"] // 10
-    photo_budget = max(0, budget - legacy_budget - video_budget)
-    budgets = {"legacy": legacy_budget, "archive_photo": photo_budget, "archive_video": video_budget}
-    present_cohorts = set(cohorts.values())
-    if not (present_cohorts >= {"archive_photo", "archive_video"}):
-        cohorts = {root: ("legacy" if c == "legacy" else "archive") for root, c in cohorts.items()}
-        budgets = {"legacy": legacy_budget, "archive": max(0, budget - legacy_budget)}
-
-    selected, split_report = choose_test_groups(
-        groups,
-        {},
-        0,
-        blocked,
-        cohorts=cohorts,
-        cohort_budgets=budgets,
-        max_test_ratio=args.max_test_ratio,
+    graph = _ConnectedGroups(_regression_shas(args.legacy_regression))
+    sample_nodes = [
+        graph.add_frame(sample["row"], (box[0] for box in sample["boxes"])) for sample in samples
+    ]
+    groups, blocked = graph.connected()
+    selected, split_report, source_counts = choose_source_groups(
+        groups, blocked, max_test_ratio=args.max_test_ratio,
     )
 
     # Pass 4: Materialize new frozen dataset with instant hardlinks and remapped YOLO labels.
@@ -274,10 +288,10 @@ def repack_dataset(args, stage: Path):
                 shutil.copyfile(src_img, dst_img)
                 dst_img.chmod(0o400)
 
-            dedup_lines = sorted({
+            dedup_lines = sorted(
                 (key_to_id[canon_key], x, y, w, h)
                 for canon_key, x, y, w, h in sample["boxes"]
-            })
+            )
             label_text = "".join(f"{cid} {x} {y} {w} {h}\n" for cid, x, y, w, h in dedup_lines)
             dst_lbl.write_text(label_text, encoding="ascii")
             dst_lbl.chmod(0o400)
@@ -308,7 +322,9 @@ def repack_dataset(args, stage: Path):
                 "class_ids": class_ids,
                 "taxonomy_parents": sorted({canonical_entries[cid]["taxonomy_parent"] for cid in class_ids}),
             }
-            if new_split == "test" and not out_row.get("exposure_evidence"):
+            if new_split == "test" and row["split"] == "train":
+                out_row["exposure_evidence"] = "Reassigned from source train. Not independent of models trained on the source split."
+            elif new_split == "test" and not out_row.get("exposure_evidence"):
                 out_row["exposure_evidence"] = (
                     "Retrospectively held out from historical training inputs"
                     if origin == "legacy"
@@ -386,6 +402,8 @@ def repack_dataset(args, stage: Path):
         for item in split_report["class_counts"]
     ])
     artifacts.append("metadata/class-split-summary.json")
+    write_json(stage / "metadata/source-split-summary.json", source_counts)
+    artifacts.append("metadata/source-split-summary.json")
 
     receipt = {
         "purpose": source_receipt.get("purpose", "comparison"),
@@ -408,6 +426,7 @@ def repack_dataset(args, stage: Path):
         "inputs": {
             "source_receipt": checksum(source_receipt_path),
             "legacy_registry": checksum(args.legacy_registry.resolve()),
+            "legacy_regression": checksum(args.legacy_regression) if args.legacy_regression else None,
             "canonical_config": checksum(canon_meta),
         },
         "split_sizes": {split: len(lists[split]) for split in ("train", "test")},
@@ -439,21 +458,28 @@ def repack_dataset(args, stage: Path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-frozen", type=Path, required=True)
-    parser.add_argument("--legacy-registry", type=Path, required=True)
+    parser.add_argument("--legacy-registry", type=Path)
+    parser.add_argument("--plan-only", action="store_true",
+                        help="Audit an already canonical freeze and write only a candidate group assignment")
     parser.add_argument("--canonical-config", type=Path, default=DEFAULT_CANONICAL_CONFIG)
     parser.add_argument("--legacy-regression", type=Path,
                         help="Optional legacy-regression-confirmed.jsonl to lock those samples in train")
     parser.add_argument("--max-test-ratio", type=float, default=DEFAULT_MAX_TEST_RATIO)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if not args.plan_only and args.legacy_registry is None:
+        parser.error("--legacy-registry is required when materializing a new freeze")
     os.umask(0o077)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.exists():
         raise FileExistsError(args.out)
     with tempfile.TemporaryDirectory(prefix=f".{args.out.name}-", dir=args.out.parent) as tmp:
         stage = Path(tmp)
-        receipt = repack_dataset(args, stage)
+        receipt = plan_split(args, stage) if args.plan_only else repack_dataset(args, stage)
         stage.rename(args.out)
+    if args.plan_only:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
     print(f"{checksum(args.out / 'receipt.json')}  {args.out / 'receipt.json'}")
     print(json.dumps(receipt["canonical_taxonomy"], ensure_ascii=False, indent=2))
     print(json.dumps(receipt["split_sizes"], ensure_ascii=False, indent=2))
