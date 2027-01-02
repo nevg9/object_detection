@@ -35,6 +35,40 @@ def _mini_registry():
 
 @unittest.skipUnless(HAS_TORCH_CV2, "requires torch and cv2")
 class TestPbiomonCascade(unittest.TestCase):
+    def test_cycles_keep_species_and_negative_slots_and_skip_incomplete_ddp_batches(self):
+        from pbiomon_train_stage2 import SpeciesCycles, sample_balanced_epoch_indices
+
+        items = [{"sp_id": sp} for sp in [7] * 17 + [5] * 9 + [9]]
+        ranks = [SpeciesCycles(items, seed=10) for _ in range(2)]
+        draws = {7: [], 5: [], 9: []}
+        for epoch in range(1, 12):
+            baseline = sample_balanced_epoch_indices(
+                items, [{}] * 7, samples_per_epoch=23, bg_ratio=0.2, sqrt_power=0.5,
+                person_items=[{}] * 5, person_ratio=0.1, seed=10, epoch=epoch,
+            )
+            schedules = [rank.apply(baseline, global_batch_size=8) for rank in ranks]
+            self.assertEqual(schedules[0], schedules[1])
+            self.assertEqual(len(schedules[0]), 16)
+            for (pool, idx), (new_pool, pick) in zip(baseline, schedules[0]):
+                self.assertEqual(pool, new_pool)
+                if pool:
+                    self.assertEqual(idx, pick)
+                else:
+                    sp = items[idx]["sp_id"]
+                    self.assertEqual(items[pick]["sp_id"], sp)
+                    draws[sp].append(pick)
+            self.assertEqual(ranks[0].unique_boxes, sum(len(set(v)) for v in draws.values()))
+        for sp, indices in draws.items():
+            pool = {i for i, it in enumerate(items) if it["sp_id"] == sp}
+            self.assertGreater(len(indices), len(pool))
+            for start in range(0, len(indices), len(pool)):
+                chunk = indices[start:start + len(pool)]
+                self.assertEqual(len(chunk), len(set(chunk)))
+                if len(chunk) == len(pool):
+                    self.assertEqual(set(chunk), pool)
+        with self.assertRaises(ValueError):
+            ranks[0].apply([(0, 1)], global_batch_size=2)
+
     def test_animal_box_diagnostics_count_unknowns_and_match_each_target_once(self):
         from pbiomon_attr_head import build_attribute_schema
         from pbiomon_cascade_eval import _diagnose_animal_boxes

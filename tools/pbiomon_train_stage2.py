@@ -45,6 +45,8 @@ from pbiomon_stage2_model import (
     build_stage2_from_registry,
 )
 
+DEPLOYMENT_SCORING = dict(alpha=1.0, beta=0.0, species_prior_power=0.5, attribute_score_power=0.65)
+
 
 def build_or_load_train_box_index(
     frozen_dir: Path,
@@ -200,6 +202,44 @@ def sample_balanced_epoch_indices(
 
     rng.shuffle(epoch_list)
     return epoch_list
+
+
+class SpeciesCycles:
+    """Replace only animal draws, preserving every species slot and both negative pools."""
+
+    def __init__(self, pos_items: list[dict[str, Any]], seed: int):
+        self.species = np.array([item["sp_id"] for item in pos_items], dtype=np.int64)
+        pools = defaultdict(list)
+        for index, sp in enumerate(self.species):
+            pools[int(sp)].append(index)
+        self.rng = np.random.default_rng(seed)
+        self.pools = {sp: self.rng.permutation(pools[sp]) for sp in sorted(pools)}
+        self.offset = defaultdict(int)
+        self.draws = defaultdict(int)
+
+    @property
+    def unique_boxes(self) -> int:
+        return sum(min(len(pool), self.draws[sp]) for sp, pool in self.pools.items())
+
+    def apply(self, indices: list[tuple[int, int]], global_batch_size: int) -> list[tuple[int, int]]:
+        # All ranks advance identical cursors. Never consume boxes in the drop_last tail.
+        usable = len(indices) // global_batch_size * global_batch_size
+        if not usable:
+            raise ValueError("Cycle sampling requires at least one complete global batch")
+        result = indices[:usable]
+        for i, (pool_id, idx) in enumerate(result):
+            if pool_id != 0:
+                continue
+            sp = int(self.species[idx])
+            pool = self.pools[sp]
+            cursor = self.offset[sp]
+            if cursor == len(pool):
+                self.rng.shuffle(pool)
+                cursor = 0
+            result[i] = (0, int(pool[cursor]))
+            self.offset[sp] = cursor + 1
+            self.draws[sp] += 1
+        return result
 
 
 class Stage2CropTrainDataset(Dataset):
@@ -367,6 +407,10 @@ def main():
     parser.add_argument("--samples-per-epoch", type=int, default=160000)
     parser.add_argument("--bg-ratio", type=float, default=0.15)
     parser.add_argument("--sqrt-power", type=float, default=0.5)
+    parser.add_argument("--species-cycles", action="store_true",
+                        help="Shuffle each species without replacement across epochs before rank sharding")
+    parser.add_argument("--score-deployment", action="store_true",
+                        help="Also score the same predictions with the fixed single-pass Cascade v2 settings")
     parser.add_argument("--batch-per-gpu", type=int, default=64)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--head-lr", type=float, default=4e-4)
@@ -519,12 +563,16 @@ def main():
         "person_ratio": args.person_ratio if person_items else 0.0,
         "num_extra_classes": num_extra_classes,
         "sqrt_power": args.sqrt_power,
+        "species_cycles": args.species_cycles,
+        "sampling_seed": args.seed,
+        "deployment_scoring": DEPLOYMENT_SCORING if args.score_deployment else None,
         "logit_adj_tau": args.logit_adj_tau,
         "label_smoothing": args.label_smoothing,
         "dropout": args.dropout,
     }
 
-    best_metric = -1.0
+    cycles = SpeciesCycles(pos_items, args.seed) if args.species_cycles else None
+    best_metric = best_deployment = -1.0
     optimizer = None
     ddp_model = None
     phase_steps = 0
@@ -565,6 +613,11 @@ def main():
             person_items=person_items,
             person_ratio=args.person_ratio if person_items else 0.0,
         )
+        if cycles is not None:
+            full_indices = cycles.apply(full_indices, args.batch_per_gpu * world_size)
+            if leader:
+                print(f"[cycles] epoch={epoch} cumulative_unique_boxes={cycles.unique_boxes}/{len(pos_items)} "
+                      f"global_slots={len(full_indices)}", flush=True)
         # Deterministic rank sharding
         shard_indices = full_indices[rank::world_size]
         ds = Stage2CropTrainDataset(
@@ -671,8 +724,24 @@ def main():
                     best_metric = score
                     torch.save(ckpt_payload, args.out / "best_stage2.pt")
 
-                tag = " ★ NEW BEST" if is_best else ""
-                for label, r in (("Pure-S2", res_pure), ("Fused-S1+S2", res_fused)):
+                metrics = {"epoch": epoch, "pure": res_pure, "fused": res_fused}
+                results = [("Pure-S2", res_pure, False), ("Fused-S1+S2", res_fused, is_best)]
+                if args.score_deployment:
+                    deploy = evaluate_cascade_records(
+                        archive_records, s2_preds, schema=schema, train_class_counts=train_class_counts,
+                        **DEPLOYMENT_SCORING,
+                    )
+                    metrics.update(deployment=deploy, deployment_scoring=DEPLOYMENT_SCORING)
+                    deploy_score = deploy["exact_1283"]["mAP50-95"]
+                    improved = deploy_score > best_deployment
+                    if improved:
+                        best_deployment = deploy_score
+                        torch.save(ckpt_payload, args.out / "best_deployment_stage2.pt")
+                    results.append(("Deployment", deploy, improved))
+                if cycles is not None:
+                    metrics["cumulative_unique_boxes"] = cycles.unique_boxes
+                for label, r, improved in results:
+                    tag = " ★ NEW BEST" if improved else ""
                     ex, sp, at = r["exact_1283"], r["species_431"], r["attributes_at_025"]
                     bk = ex["buckets"]
                     print(
@@ -680,11 +749,11 @@ def main():
                         f"wAP50={ex['wAP50']:.4f} | Species: sp50={sp['mAP50']:.4f} sp95={sp['mAP50-95']:.4f} "
                         f"sp_w50={sp['wAP50']:.4f} | Attr: G={at['gender_acc']} A={at['age_acc']} | "
                         f"m10={bk['main_ge10']['mAP50-95']:.4f} rare={bk['rare_10_19']['mAP50-95']:.4f} "
-                        f"tail={bk['tail_lt10']['mAP50-95']:.4f}{tag if label=='Fused-S1+S2' else ''} ({time.time()-ev_t0:.0f}s)",
+                        f"tail={bk['tail_lt10']['mAP50-95']:.4f}{tag} ({time.time()-ev_t0:.0f}s)",
                         flush=True,
                     )
                 with (args.out / "metrics.jsonl").open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps({"epoch": epoch, "pure": res_pure, "fused": res_fused}, ensure_ascii=False) + "\n")
+                    mf.write(json.dumps(metrics, ensure_ascii=False) + "\n")
         if is_ddp:
             dist.barrier()
 
