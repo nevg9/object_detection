@@ -7,7 +7,6 @@ import gzip
 import json
 import os
 from pathlib import Path
-import time
 
 import cv2
 import numpy as np
@@ -253,85 +252,6 @@ def calibrate_head(path, frozen, logits, predictions, schema, scoring, power, sp
     return adjust_head_prior(logits, predictions, sampled, state["metadata"]["sample"]["cap"],
                              boxes, np.array(schema["cls_to_sp"]), prior, power, species_weight, support=support,
                              cls_ga=(np.array(schema["cls_to_g"]), np.array(schema["cls_to_a"])))
-
-
-def neighbor_evidence(train, labels, query, species, probabilities):
-    """Yield bounded log ratios of local to sampled class frequency within a species.
-
-    Inputs consist only of unit vectors, bank labels, schema and predicted probabilities.
-    The bank is small per species. Bound peak memory also for very large query sets.
-    """
-    train_sp = species[labels]
-    sizes = np.bincount(labels, minlength=len(species))
-    relevant = np.argwhere(probabilities >= .10)
-    for sid in np.unique(relevant[:, 1]):
-        bank = np.flatnonzero(train_sp == sid)
-        classes = np.unique(labels[bank])
-        if len(classes) < 2 or len(bank) < 25:
-            continue
-        vectors = train[bank]
-        indices = relevant[relevant[:, 1] == sid, 0]
-        for start in range(0, len(indices), 2048):
-            idx = indices[start:start + 2048]
-            sim, neighbors = torch.topk(query[idx] @ vectors.T, k=24, dim=1)
-            weights = (sim / .04).softmax(1).numpy()
-            local = labels[bank[neighbors.numpy()]]
-            for c in classes:
-                mass = (weights * (local == c)).sum(1)
-                rate = sizes[c] / len(bank)
-                yield idx, c, np.clip(np.log(.35 + .65 * mass / rate), -1., 2.).astype(np.float32)
-
-
-def neighbor_prior(schema, boxes, mode):
-    """Add a smoothed, train-only log prior before pooling the two heads."""
-    sp = np.array(schema["cls_to_sp"])
-    group = 4 * sp + np.array(schema["cls_to_a"])
-    counts = np.array([int(boxes[str(i)]) for i in range(len(sp))])
-    age = np.bincount(group, weights=counts)[group]
-    terms = {"age": np.log(age + 5), "exact": np.log(counts + 5)}
-    if mode == "mixed":
-        return (.5 * (terms["age"] + terms["exact"])).astype(np.float32)
-    return terms[mode].astype(np.float32)
-
-
-@torch.inference_mode()
-def add_neighbors(path, directory, frozen, features, keys, logits, predictions, schema, scoring, strength,
-                  prior_mode=None):
-    """Use the very same train-only shards as the fitted head and no additional encoder pass."""
-    from pbiomon_cascade_eval import species_prior_weights
-
-    start = time.monotonic()
-    if not np.isfinite(strength) or strength <= 0:
-        raise ValueError("Neighbor evidence weight must be finite and positive")
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    meta = state["metadata"]
-    info, train, labels = load_training(directory, frozen, meta["checkpoint_sha256"])
-    if (info != meta["sample"] or meta.get("task", "exact") != "exact"
-            or len(features) != len(keys) or not torch.equal(
-                torch.bincount(labels, minlength=len(state["counts"])), state["counts"])):
-        raise ValueError("Neighbor bank must match the exact classifier's training sample")
-    counts = json.loads((frozen / "class-counts.json").read_bytes())["train"]
-    prior = species_prior_weights(schema, counts["images"], scoring["species_prior_power"])
-    prob = np.stack([predictions[k][2] for k in keys])
-    if prior is not None:
-        prob = prob * prior
-    prob /= prob.sum(1, keepdims=True)
-
-    def unit(x):
-        return nn.functional.normalize(normalized_features(x, state["center"], state["scale"]), dim=1)
-
-    query = unit(torch.from_numpy(features))
-    train = unit(train)
-    ready = time.monotonic()
-    species = np.array(schema["cls_to_sp"])
-    updated = np.stack([logits[k] for k in keys])
-    for idx, c, evidence in neighbor_evidence(train, labels.numpy(), query, species, prob):
-        updated[idx, c] += strength * evidence
-    if prior_mode:
-        updated += neighbor_prior(schema, counts["boxes"], prior_mode)
-    print(f"[neighbors] bank={len(train)} queries={len(keys)} setup={ready-start:.2f}s "
-          f"lookup={time.monotonic()-ready:.2f}s", flush=True)
-    return dict(zip(keys, updated))
 
 
 @torch.inference_mode()

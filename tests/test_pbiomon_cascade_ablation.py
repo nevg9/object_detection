@@ -128,30 +128,69 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
-    def test_neighbor_prior_pools_only_the_same_species_and_age(self):
-        from pbiomon_stage2_probe import neighbor_prior
-        s = dict(cls_to_sp=[0, 0, 0, 1], cls_to_a=[1, 1, 2, 1])
-        boxes = {"0": 60, "1": 30, "2": 5, "3": 1000}
-        age = neighbor_prior(s, boxes, "age")
-        exact = neighbor_prior(s, boxes, "exact")
-        np.testing.assert_allclose(age, np.log([95, 95, 10, 1005]))
-        np.testing.assert_allclose(exact, np.log([65, 35, 10, 1005]))
-        np.testing.assert_allclose(neighbor_prior(s, boxes, "mixed"), (age + exact)/2, rtol=1e-6)
+    def test_legacy_replay_only_ignores_new_detector_diagnostics(self):
+        from pbiomon_stage2_probe_eval import verify_baseline
+        key = "archive_animal_alpha100_ungated"
+        original = {key: {"animal_boxes": {"detector_ap50": .95}}}
+        updated = {key: {"animal_boxes": {"detector_ap50": .95, "detector_joint_metrics": {"ap50": .94}}}}
+        verify_baseline(updated, original)
+        updated[key]["animal_boxes"]["detector_ap50"] = .8
+        with self.assertRaises(ValueError):
+            verify_baseline(updated, original)
 
-    def test_neighbors_compare_classes_in_one_species_only(self):
-        from pbiomon_stage2_probe import neighbor_evidence
+    def test_online_exact_head_reload_single_pass_and_offline_parity(self):
+        from pbiomon_attr_head import build_attribute_schema
+        from pbiomon_cascade_eval import combine_stage1_stage2_box, compose_exact_scores
+        from pbiomon_stage2_model import build_stage2_from_registry
+        from pbiomon_stage2_online import OnlineExactHead, load_online_head, predict_online
+        from pbiomon_stage2_probe import adjust_head_prior, normalized_features
 
-        labels = np.repeat([0, 1, 2, 3], [30, 30, 100, 1])
-        species = np.array([0, 0, 1, 2])
-        bank = torch.tensor([[1., 0.], [0., 1.], [1., 0.], [1., 0.]])[labels]
-        queries = torch.tensor([[1., 0.], [0., 1.], [1., 0.]])
-        p = np.array([[.7, .2, .1], [.7, .2, .1], [.09, .81, .1]])
-        output = list(neighbor_evidence(bank, labels, queries, species, p))
-        self.assertEqual([c for _, c, _ in output], [0, 1])
-        for idx, c, vote in output:
-            np.testing.assert_array_equal(idx, [0, 1])
-            self.assertAlmostEqual(vote[c], np.log(.35 + .65 / .5), places=5)
-            self.assertEqual(vote[1-c], -1.)
+        torch.manual_seed(7)
+        registry = [dict(id=i, name=str(i), species=s, gender=g, age=a) for i, (s, g, a) in enumerate([
+            ("a", "雄性", "成体"), ("a", "雌性", "亚成体"), ("b", "无法区分", "幼体")])]
+        schema = build_attribute_schema(registry)
+        model = build_stage2_from_registry(registry, backbone_name="resnet18-tiny", pretrained=False,
+                                           num_extra_classes=2, embed_dim=32, sp_emb_dim=8).eval()
+        d = model.backbone.feat_dim
+        state = dict(counts=torch.tensor([5, 3, 0]), center=torch.randn(d), scale=torch.rand(d) + .5,
+                     weight=torch.randn(3, d) * .02, bias=torch.randn(3),
+                     metadata=dict(checkpoint_sha256="test", sample=dict(registry_sha256="test", cap=5)))
+        boxes = torch.tensor([10, 7, 0])
+        prior = torch.tensor([2., 4.])
+        module = OnlineExactHead(state, schema, boxes, prior)
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "head.ts")
+            torch.jit.save(torch.jit.script(module), path)
+            head = load_online_head(path, "test", "test")
+            with self.assertRaisesRegex(ValueError, "different model"):
+                load_online_head(path, "other", "test")
+        images, meta, scores = torch.randn(3, 3, 64, 64), torch.zeros(3, 5), torch.tensor([.8, .23, .95])
+        calls = []
+        handle = model.backbone.register_forward_hook(lambda m, inp, v: calls.append(v))
+        result = predict_online(model, head, images, meta, scores)
+        handle.remove()
+        self.assertEqual(len(calls), 1)
+        base = model.predict_probs(images, meta)
+        self.assertNotIn("features", base)
+        for k in ("p_person", "p_bg", "p_gender", "p_age"):
+            torch.testing.assert_close(result[k], base[k])
+        x = normalized_features(calls[0], state["center"], state["scale"])
+        raw = torch.nn.functional.linear(x, state["weight"], state["bias"]).numpy()
+        raw[:, 2] = 0.
+        P = {i: tuple(base[k][i].numpy() for k in ("p_bg", "p_person", "p_species", "p_gender", "p_age"))
+             for i in range(3)}
+        sp, g, a = (np.array(schema["cls_to_" + k]) for k in ("sp", "g", "a"))
+        logits, pooled = adjust_head_prior(dict(enumerate(raw)), P, state["counts"].numpy(), 5, boxes.numpy(),
+                                          sp, prior.numpy(), .5, .2, support=32., cls_ga=(g, a))
+        for i in P:
+            bg, _, prob, pg, pa = pooled[i]
+            det, s = combine_stage1_stage2_box(scores[i], -1, bg, prob, alpha=1., species_weights=prior.numpy())
+            exact = compose_exact_scores(s, pg, pa, None, sp, g * 4 + a, power=.65, head_logits=logits[i],
+                                         head_weight=.25)
+            np.testing.assert_allclose(result["p_species"][i], s, atol=2e-6)
+            np.testing.assert_allclose(result["exact_scores"][i], det * exact, atol=2e-6)
+            single = predict_online(model, head, images[i:i+1], meta[i:i+1], scores[i:i+1])
+            torch.testing.assert_close(single["exact_scores"][0], result["exact_scores"][i])
 
     def test_prior_correction_uses_training_frequencies_and_applies_species_prior_once(self):
         from pbiomon_stage2_probe import adjust_head_prior

@@ -218,7 +218,8 @@ class Stage2CascadeClassifier(nn.Module):
             else:
                 p.requires_grad = bool(trainable)
 
-    def forward(self, images: torch.Tensor, meta: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, images: torch.Tensor, meta: torch.Tensor, *,
+                return_features: bool = False) -> dict[str, torch.Tensor]:
         vis = self.backbone(images)
         m_emb = self.meta_mlp(meta.to(dtype=vis.dtype))
         h = self.shared_proj(torch.cat((vis, m_emb), dim=-1))
@@ -244,15 +245,19 @@ class Stage2CascadeClassifier(nn.Module):
         g_feat = F.dropout(g_mod + self.gender_mlp(g_mod), p=self.dropout_p, training=self.training)
         gender_logits = self.gender_out(g_feat)
 
-        return {
+        output = {
             "sp_logits": sp_logits,          # (B, nc_sp + 1)
             "age_logits": age_logits,        # (B, 4)
             "gender_logits": gender_logits,  # (B, 3)
         }
+        if return_features:
+            output["features"] = vis
+        return output
 
     @torch.no_grad()
-    def predict_probs(self, images: torch.Tensor, meta: torch.Tensor, temp: float = 1.0) -> dict[str, torch.Tensor]:
-        out = self.forward(images, meta)
+    def predict_probs(self, images: torch.Tensor, meta: torch.Tensor, temp: float = 1.0, *,
+                      return_features: bool = False) -> dict[str, torch.Tensor]:
+        out = self.forward(images, meta, return_features=return_features)
         sp_raw = out["sp_logits"].float() / max(float(temp), 1e-4)
         p_all = F.softmax(sp_raw, dim=-1)
         p_bg = p_all[:, self.bg_class_id]
@@ -267,6 +272,8 @@ class Stage2CascadeClassifier(nn.Module):
         }
         if self.person_class_id is not None:
             res["p_person"] = p_all[:, self.person_class_id]
+        if return_features:
+            res["features"] = out["features"]
         return res
 
     def compose_exact_1283(
