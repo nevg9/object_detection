@@ -366,9 +366,12 @@ def main():
     parser.add_argument("--reuse-props", action="store_true", help="Explicitly reuse matching saved empty and human predictions")
     parser.add_argument("--species-prior-power", type=float, default=0.0)
     parser.add_argument("--attribute-score-power", type=float, default=1.0)
+    parser.add_argument("--alpha", type=float, default=0.95, help="Detector weight in animal ranking, independent of routing")
     args = parser.parse_args()
     if args.reuse_props and not args.save_props_dir:
         parser.error("--reuse-props requires --save-props-dir")
+    if not 0.0 <= args.alpha <= 1.0:
+        parser.error("--alpha must be in [0, 1]")
 
     from ultralytics import YOLO
 
@@ -519,7 +522,7 @@ def main():
         )
 
     scoring = dict(
-        alpha=0.95, beta=0.0, species_prior_power=args.species_prior_power,
+        alpha=args.alpha, beta=0.0, species_prior_power=args.species_prior_power,
         attribute_score_power=args.attribute_score_power,
     )
     report = {
@@ -533,10 +536,13 @@ def main():
     }
     # AP over all proposals, then the historical gate and an actual operating point.
     # Index the probabilities again after filtering to keep each crop paired with its box.
+    # Preserve the historic alpha095 report keys for the default configuration.
+    tag = f"{args.alpha:.2f}" if round(args.alpha, 2) == args.alpha else str(args.alpha)
+    prefix = "archive_animal_alpha" + tag.replace(".", "")
     for name, cutoff, bg_limit in (
-        ("archive_animal_alpha095_ungated", 0.0, None),
-        ("archive_animal_alpha095_hard_gated_bg050_per050", 0.0, 0.50),
-        ("archive_animal_alpha095_conf020_bg070_per050", 0.20, 0.70),
+        (f"{prefix}_ungated", 0.0, None),
+        (f"{prefix}_hard_gated_bg050_per050", 0.0, 0.50),
+        (f"{prefix}_conf020_bg070_per050", 0.20, 0.70),
     ):
         filtered, scores = [], {}
         for i, row in enumerate(archive_rows):
@@ -549,7 +555,7 @@ def main():
                 props.append(prop)
             filtered.append({**row, "proposals": props})
         report[name] = evaluate_cascade_records(
-            filtered, scores, schema=schema, train_class_counts=train_counts, **scoring
+            filtered, scores, schema=schema, train_class_counts=train_counts, box_diagnostics=True, **scoring
         )
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Saved 3-domain joint evaluation report -> {args.out}", flush=True)

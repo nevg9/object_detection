@@ -159,7 +159,6 @@ def extract_stage1_proposals(
     mine_hard_neg_iou: float | None = None,
     rank: int = 0,
     world_size: int = 1,
-    flip: bool = False,
 ) -> Path:
     """Run Stage-1 YOLO detector on an image list and save compact proposal records (JSONL.GZ)."""
     from PIL import ImageFile
@@ -198,7 +197,7 @@ def extract_stage1_proposals(
             if bgr is None or bgr.size == 0:
                 continue
             valid_paths.append(p)
-            valid_bgrs.append(cv2.flip(bgr, 1) if flip else bgr)
+            valid_bgrs.append(bgr)
         if not valid_paths:
             continue
         results = model.predict(
@@ -208,7 +207,6 @@ def extract_stage1_proposals(
             iou=nms_iou,
             max_det=max_det,
             agnostic_nms=agnostic_nms,
-            **({"rect": False} if flip else {}),
             half=torch.cuda.is_available(),
             device=device,
             verbose=False,
@@ -222,9 +220,6 @@ def extract_stage1_proposals(
                 conf_arr = boxes_obj.conf.detach().cpu().numpy()
                 cls_arr = boxes_obj.cls.detach().cpu().numpy().astype(int)
                 for box, score, cid in zip(xyxy_arr, conf_arr, cls_arr):
-                    if flip:
-                        box = box.copy()
-                        box[[0, 2]] = orig_w - box[[2, 0]]
                     cid = int(cid)
                     if is_two_class_s1:
                         # 2-class Stage-1 (0: animal, 1: person): emit animal boxes as class-agnostic proposals
@@ -305,36 +300,6 @@ def extract_stage1_proposals(
     return target_path
 
 
-def refine_animal_boxes(records, mirror_records, min_iou=0.55):
-    """Vote on locations after crop inference. Both lists use original image coordinates."""
-    by_image = {r["image"]: r for r in mirror_records}
-    if (len(by_image) != len(mirror_records) or len(by_image) != len(records)
-            or set(by_image) != {r["image"] for r in records}):
-        raise ValueError("Box voting requires identical, unique image sets")
-    refined = []
-    for rec in records:
-        other = by_image[rec["image"]]
-        if (rec["w"], rec["h"]) != (other["w"], other["h"]):
-            raise ValueError("Box voting requires identical image dimensions")
-        base, votes = rec["proposals"], other["proposals"]
-        if any(p.get("s1_cls") != 0 for p in base + votes):
-            raise ValueError("Box voting requires Cascade v2 animal proposals")
-        if not base or not votes:
-            refined.append(rec)
-            continue
-        boxes = np.asarray([p["xyxy"] for p in base], dtype=np.float32)
-        aux = np.asarray([p["xyxy"] for p in votes], dtype=np.float32)
-        ious = box_iou_matrix(boxes, aux)
-        props = list(base)
-        for i, j in enumerate(ious.argmax(1)):
-            if ious[i, j] >= min_iou:
-                a, b = base[i]["conf"], votes[j]["conf"]
-                if a + b > 0:
-                    props[i] = {**base[i], "xyxy": ((a * boxes[i] + b * aux[j]) / (a + b)).tolist()}
-        refined.append({**rec, "proposals": props})
-    return refined
-
-
 class _ProposalCropDataset(Dataset):
     """Loads full-res images once per proposal batch and yields standardized crops + 5-d meta."""
 
@@ -382,7 +347,6 @@ def infer_stage2_on_proposals(
     workers: int = 4,
     device: torch.device,
     temp: float = 1.0,
-    flip: bool = False,
 ) -> dict[tuple[int, int], tuple[float, np.ndarray, np.ndarray, np.ndarray]]:
     """Run Stage-2 classifier on all proposals, returning {(img_idx, prop_idx): (p_bg, p_sp, p_g, p_a)}."""
     flat_items: list[tuple[int, int, str, list[float]]] = []
@@ -406,10 +370,6 @@ def infer_stage2_on_proposals(
         metas = metas.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp):
             out = model.predict_probs(imgs, metas, temp=temp)
-            if flip:
-                # The five metadata fields (size, aspect, vertical center, IR) are flip invariant.
-                flipped = model.predict_probs(imgs.flip(-1), metas, temp=temp)
-                out = {key: (val + flipped[key]) * 0.5 for key, val in out.items()}
         p_non_animal = out["p_bg"] + out.get("p_person", 0.0)
         p_bg = p_non_animal.clamp(0.0, 1.0).cpu().numpy()
         p_sp = out["p_species"].cpu().numpy()
@@ -419,6 +379,61 @@ def infer_stage2_on_proposals(
             key = (int(img_idxs[b]), int(prop_idxs[b]))
             results[key] = (float(p_bg[b]), p_sp[b], p_g[b], p_a[b])
     return results
+
+
+def _diagnose_animal_boxes(records, predictions, schema):
+    """Measure AP without class splits, then audit one top-ranked tuple per matched box.
+
+    Pair once in detector confidence order at IoU 0.5, ignoring the class.
+    Unlike Attr@0.25, both predicted and annotated unknowns count here.
+    """
+    from pbiomon_train_stage1_v2 import _match_ap_per_class
+
+    counts = dict(targets=0, matched=0, wrong_species=0, gender_only=0, age_only=0,
+                  both_attributes=0, exact=0, unknown_to_known_gender=0, known_to_unknown_gender=0)
+    detector, fused = [], []
+    for rec, scores in zip(records, predictions, strict=True):
+        props, gt = rec["proposals"], rec["gts"]
+        boxes = [{"xyxy": t["xyxy"], "cls": 0} for t in gt]
+        det, obj = [], []
+        for prop, (score, cid) in zip(props, scores, strict=True):
+            if not 0 <= cid < schema["nc"]:
+                raise ValueError("Box diagnostics require a complete label prediction for every proposal")
+            det.append(dict(xyxy=prop["xyxy"], cls=0, conf=prop["conf"]))
+            obj.append(dict(xyxy=prop["xyxy"], cls=0, conf=score))
+        detector.append(dict(gts=boxes, preds=det))
+        fused.append(dict(gts=boxes, preds=obj))
+        counts["targets"] += len(gt)
+        if not props or not gt:
+            continue
+        ious = box_iou_matrix(np.array([t["xyxy"] for t in gt], dtype=np.float32),
+                              np.array([p["xyxy"] for p in props], dtype=np.float32))
+        seen = set()
+        for j in sorted(range(len(props)), key=lambda j: -props[j]["conf"]):
+            k = int(ious[:, j].argmax())
+            if ious[k, j] < 0.5 or k in seen:
+                continue
+            seen.add(k)
+            counts["matched"] += 1
+            cid, target = scores[j][1], gt[k]
+            if schema["cls_to_sp"][cid] != target["sp_id"]:
+                counts["wrong_species"] += 1
+                continue
+            gender = schema["cls_to_g"][cid]
+            wrong_g = gender != target["g_id"]
+            wrong_a = schema["cls_to_a"][cid] != target["a_id"]
+            if wrong_g:
+                counts["unknown_to_known_gender"] += int(target["g_id"] == 0)
+                counts["known_to_unknown_gender"] += int(gender == 0)
+                counts["both_attributes" if wrong_a else "gender_only"] += 1
+            else:
+                counts["age_only" if wrong_a else "exact"] += 1
+    iou50 = IOU_THRESHOLDS[:1]
+    return {
+        "detector_ap50": _match_ap_per_class(detector, 0, iou50)["ap50"],
+        "fused_objectness_ap50": _match_ap_per_class(fused, 0, iou50)["ap50"],
+        "top1_at_iou50": counts,
+    }
 
 
 def evaluate_cascade_records(
@@ -436,6 +451,7 @@ def evaluate_cascade_records(
     attr_conf_thr: float = 0.25,
     species_prior_power: float = 0.0,
     attribute_score_power: float = 1.0,
+    box_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Compute Archive Exact-1283, Species-431, Buckets, and Attr@0.25 metrics on proposal records.
 
@@ -459,6 +475,7 @@ def evaluate_cascade_records(
     sp_tp_list, sp_conf_list, sp_pcls_list, sp_tcls_list = [], [], [], []
     g_correct = g_labeled = a_correct = a_labeled = 0
     total_props = routed_props = 0
+    diagnostic_rows = []
 
     for img_idx, rec in enumerate(proposal_records):
         gts = rec.get("gts") or []
@@ -471,6 +488,8 @@ def evaluate_cascade_records(
         ex_boxes, ex_scores, ex_cids = [], [], []
         sp_boxes, sp_scores, sp_cids = [], [], []
         top1_boxes, top1_scores, top1_sp, top1_g, top1_a = [], [], [], [], []
+        if box_diagnostics:
+            diagnostic_rows.append([])
 
         for prop_idx, prop in enumerate(rec.get("proposals") or []):
             total_props += 1
@@ -512,6 +531,8 @@ def evaluate_cascade_records(
                 k_ex = min(top_k_exact, len(ex_score_vec))
                 top_ex_idx = np.argpartition(ex_score_vec, -k_ex)[-k_ex:]
                 top_ex_idx = top_ex_idx[np.argsort(ex_score_vec[top_ex_idx])[::-1]]
+                if box_diagnostics:
+                    diagnostic_rows[-1].append((s_obj, int(top_ex_idx[0])))
                 for eid in top_ex_idx:
                     sc = float(ex_score_vec[eid])
                     if sc >= min_score:
@@ -530,6 +551,8 @@ def evaluate_cascade_records(
                 top1_g.append(best_g)
                 top1_a.append(best_a)
             else:
+                if box_diagnostics:
+                    diagnostic_rows[-1].append((det_conf, s1_ex))
                 if det_conf >= min_score:
                     ex_boxes.append(xyxy)
                     ex_scores.append(det_conf)
@@ -618,7 +641,7 @@ def evaluate_cascade_records(
     sp_weights = np.array([sp_nt[int(c)] for c in sp_idx], dtype=np.float64)
     wsum = max(float(sp_weights.sum()), 1.0)
 
-    return {
+    report = {
         "images": len(proposal_records),
         "total_proposals": int(total_props),
         "routed_to_stage2": int(routed_props),
@@ -656,6 +679,9 @@ def evaluate_cascade_records(
             "age_acc": round(a_correct / a_labeled, 6) if a_labeled else None,
         },
     }
+    if box_diagnostics:
+        report["animal_boxes"] = _diagnose_animal_boxes(proposal_records, diagnostic_rows, schema)
+    return report
 
 
 def _merge_shards(out_path: Path, world_size: int) -> None:
@@ -685,7 +711,6 @@ def main():
     p_ext.add_argument("--max-images", type=int, default=0)
     p_ext.add_argument("--mine-hard-neg-iou", type=float, default=None)
     p_ext.add_argument("--class-aware-nms", action="store_true")
-    p_ext.add_argument("--flip-images", action="store_true", help="Mirror images and map boxes back before saving")
 
     p_eval = sub.add_parser("evaluate", help="Evaluate Stage-1 + Stage-2 cascade on Archive proposals")
     p_eval.add_argument("--frozen", type=Path, required=True)
@@ -703,14 +728,11 @@ def main():
                         help="Exponent for training species frequencies applied before renormalization")
     p_eval.add_argument("--attribute-score-power", type=float, default=1.0,
                         help="Exponent on the conditional attribute score for Exact ranking only")
-    p_eval.add_argument("--flip-crops", action="store_true", help="Average original and flipped Stage-2 probabilities")
-    p_eval.add_argument("--box-vote-proposals", type=Path,
-                        help="Cascade v2 mirrored proposals in original coordinates, used only for final box coordinates")
     p_eval.add_argument("--cache-dir", type=str, default=None)
 
     args = parser.parse_args()
     if args.cmd == "evaluate" and (
-        args.flip_crops or args.box_vote_proposals or args.species_prior_power != 0 or args.attribute_score_power != 1
+        args.species_prior_power != 0 or args.attribute_score_power != 1
     ) and args.stage2_ckpt is None:
         parser.error("Stage-2 scoring options require --stage2-ckpt")
     registry = json.loads((args.frozen / "classes.json").read_bytes())
@@ -737,7 +759,6 @@ def main():
             batch_size=args.batch,
             device=device,
             agnostic_nms=not args.class_aware_nms,
-            flip=args.flip_images,
             max_images=args.max_images,
             mine_hard_neg_iou=args.mine_hard_neg_iou,
             rank=rank,
@@ -801,7 +822,7 @@ def main():
             model.load_state_dict(sd, strict=True)
             model.to(device)
             scoring = dict(species_prior_power=args.species_prior_power, attribute_score_power=args.attribute_score_power)
-            report["scoring"] = {**scoring, "flip_crops": args.flip_crops, "temperature": args.temp,
+            report["scoring"] = {**scoring, "temperature": args.temp,
                                  "stage2_ckpt": str(args.stage2_ckpt), "proposals": str(args.proposals)}
             s2_preds = infer_stage2_on_proposals(
                 model,
@@ -812,11 +833,7 @@ def main():
                 workers=args.workers,
                 device=device,
                 temp=args.temp,
-                flip=args.flip_crops,
             )
-            if args.box_vote_proposals is not None:
-                records = refine_animal_boxes(records, read_jsonl_gz(args.box_vote_proposals))
-                report["scoring"]["box_vote_proposals"] = str(args.box_vote_proposals)
             if args.grid_search:
                 grid = []
                 beta_grid = (0.0, 0.2, 0.35) if has_s1_species else (0.0,)
