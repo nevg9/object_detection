@@ -29,7 +29,7 @@ def restore_cache(args, report, rows):
             raise ValueError("Incomplete or invalid Archive probabilities")
         scores = dict(zip(keys, zip(*arrays)))
         logits = exact_logits(args.work / "head.pt", cache["features"], keys, checkpoint, args.frozen,
-                              predictions=scores)
+                              predictions=scores, patch_std=bool(cache.get("patch_std", False)))
     return scores, logits
 
 

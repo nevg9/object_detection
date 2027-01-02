@@ -146,14 +146,14 @@ def extract(args):
     features, valid = [], []
     for i, (batch, ok) in enumerate(loader):
         with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-            vis = model.backbone(batch.to(device, non_blocking=True))
+            vis = model.backbone(batch.to(device, non_blocking=True), patch_std=args.patch_std)
         features.append(vis.half().cpu().numpy())
         valid.append(ok.numpy())
         if rank == 0 and (i % 25 == 0 or i + 1 == len(loader)):
             print(f"[train features] batch {i+1}/{len(loader)}", flush=True)
     with (args.work / f"train-{rank}.npz").open("xb") as f:
         np.savez(f, features=np.concatenate(features), valid=np.concatenate(valid),
-                 rank=rank, world=world, plan_sha256=info["plan_sha256"],
+                 rank=rank, world=world, plan_sha256=info["plan_sha256"], patch_std=args.patch_std,
                  checkpoint_sha256=checksum(args.checkpoint))
 
 
@@ -161,11 +161,15 @@ def load_training(work, frozen, checkpoint):
     info, rows = checked_plan(work, frozen)
     with np.load(work / "train-0.npz", allow_pickle=False) as first:
         world = int(first["world"])
+        patch_std = bool(first.get("patch_std", False))
+    if patch_std:
+        info = {**info, "patch_std": True}
     data, labels = [], []
     for rank in range(world):
         y = np.asarray([r["label"] for r in rows[rank::world]], dtype=np.int64)
         with np.load(work / f"train-{rank}.npz", allow_pickle=False) as shard:
             if (int(shard["rank"]) != rank or int(shard["world"]) != world
+                    or bool(shard.get("patch_std", False)) != patch_std
                     or str(shard["plan_sha256"]) != info["plan_sha256"]
                     or str(shard["checkpoint_sha256"]) != checkpoint):
                 raise ValueError("Incompatible training features")
@@ -255,7 +259,7 @@ def calibrate_head(path, frozen, logits, predictions, schema, scoring, power, sp
 
 
 @torch.inference_mode()
-def exact_logits(head_path, features, keys, checkpoint_sha256, frozen, *, predictions=None):
+def exact_logits(head_path, features, keys, checkpoint_sha256, frozen, *, predictions=None, patch_std=False):
     """Score already extracted crops. Ground truth never enters the classifier."""
     head = torch.load(head_path, map_location="cpu", weights_only=True)
     info = head["metadata"]["sample"]
@@ -265,6 +269,8 @@ def exact_logits(head_path, features, keys, checkpoint_sha256, frozen, *, predic
         raise ValueError("Classifier and feature inputs do not match")
     if len(features) != len(keys) or len(set(keys)) != len(keys):
         raise ValueError("Feature to proposal alignment failed")
+    if patch_std != info.get("patch_std", False) or features.shape[1] != len(head["center"]):
+        raise ValueError("Visual pooling does not match the classifier")
     logits = []
     for batch in torch.from_numpy(features).split(1024):
         x = normalized_features(batch, head["center"], head["scale"])
@@ -337,6 +343,10 @@ def fit(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = checksum(args.checkpoint)
     info, x, y = load_training(args.features or args.work, args.frozen, checkpoint)
+    if args.base_only:
+        if not info.pop("patch_std", False) or x.size(1) % 3:
+            raise ValueError("--base-only requires features extracted with --patch-std")
+        x = x[:, :2 * (x.size(1) // 3)].contiguous()
     registry = json.loads((args.frozen / "classes.json").read_bytes())
     x, y = x.to(device).float(), y.to(device)
     counts = torch.bincount(y, minlength=len(registry))
@@ -436,6 +446,7 @@ def main():
     encode.add_argument("--checkpoint", type=Path, required=True)
     encode.add_argument("--cache-dir")
     encode.add_argument("--workers", type=int, default=4)
+    encode.add_argument("--patch-std", action="store_true", help="Append DINO patch variability to CLS and mean")
     train = stages.add_parser("fit")
     train.add_argument("--checkpoint", type=Path, required=True)
     train.add_argument("--epochs", type=int, default=20)
@@ -443,6 +454,7 @@ def main():
     train.add_argument("--ranking-weight", type=float, default=0.,
                        help="Add a same-species pairwise training loss to the exact head")
     train.add_argument("--features", type=Path, help="Read previously extracted training shards without changing them")
+    train.add_argument("--base-only", action="store_true", help="Paired control using only CLS and mean features")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     if args.command == "prepare":

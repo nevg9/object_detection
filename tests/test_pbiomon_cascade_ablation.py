@@ -128,6 +128,66 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
+    def test_patch_statistics_exclude_registers_and_leave_all_base_outputs_unchanged(self):
+        from types import SimpleNamespace
+        from pbiomon_attr_head import build_attribute_schema
+        from pbiomon_stage2_model import build_stage2_from_registry
+        from pbiomon_stage2_online import OnlineExactHead, compile_stage2
+
+        class Tokens(torch.nn.Module):
+            def forward(self, pixel_values):
+                z = pixel_values[:, 0, :16, :16].flatten(1)
+                return SimpleNamespace(last_hidden_state=torch.stack((z, z + 100, z - 100, z + 1, z + 5), 1))
+
+        registry = [dict(id=i, name=str(i), species="x", gender="无法区分", age=a)
+                    for i, a in enumerate(("亚成体", "成体"))]
+        model = build_stage2_from_registry(registry, backbone_name="resnet18-tiny", pretrained=False,
+                                           num_extra_classes=2, embed_dim=32, sp_emb_dim=8).eval()
+        x, meta = torch.rand(3, 3, 32, 32), torch.rand(3, 5)
+        with self.assertRaisesRegex(ValueError, "DINOv2"):
+            model.backbone(x, patch_std=True)
+        model.backbone.kind, model.backbone.num_registers, model.backbone.net = "dinov2", 2, Tokens()
+        old = model.predict_probs(x, meta, return_features=True)
+        new = model.predict_probs(x, meta, return_features=True, patch_std=True)
+        for k in old.keys() - {"features"}:
+            torch.testing.assert_close(old[k], new[k], atol=0, rtol=0)
+        torch.testing.assert_close(old["features"], new["features"][:, :512])
+        torch.testing.assert_close(new["features"][:, 512:], torch.full((3, 256), 2.))
+        state = dict(counts=torch.tensor([2, 2]), center=torch.zeros(768), scale=torch.ones(768),
+                     weight=torch.randn(2, 768) * .01, bias=torch.zeros(2),
+                     metadata=dict(checkpoint_sha256="test", sample=dict(registry_sha256="test", cap=2,
+                                                                         patch_std=True)))
+        head = OnlineExactHead(state, build_attribute_schema(registry), torch.tensor([2, 2]), torch.ones(1))
+        combined = compile_stage2(model, torch.jit.script(head), 32, .12)
+        self.assertEqual(combined(x, meta, torch.ones(3))["exact_scores"].shape, (3, 2))
+
+    def test_mismatched_feature_shards_are_rejected(self):
+        from pbiomon_stage2_probe import load_training
+        from pbiomon_train import checksum
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "classes.json").write_text("[]")
+            (root / "train.txt").write_text("a\nb\n")
+            with gzip.open(root / "sample.jsonl.gz", "wt") as stream:
+                stream.write('{"label":0}\n{"label":1}\n')
+            info = dict(split="train", train_sha256=checksum(root / "train.txt"),
+                        registry_sha256=checksum(root / "classes.json"),
+                        plan_sha256=checksum(root / "sample.jsonl.gz"))
+            (root / "sample.json").write_text(json.dumps(info))
+            def make(rank, patch):
+                np.savez(root / f"train-{rank}.npz", features=np.ones((1, 6)), valid=np.array([True]),
+                         world=2, rank=rank, plan_sha256=info["plan_sha256"], checkpoint_sha256="check",
+                         patch_std=patch)
+            make(0, True)
+            make(1, False)
+            with self.assertRaisesRegex(ValueError, "Incompatible training features"):
+                load_training(root, root, "check")
+            make(1, True)
+            meta, x, labels = load_training(root, root, "check")
+            self.assertTrue(meta["patch_std"])
+            self.assertEqual(x.shape, (2, 6))
+            self.assertEqual(labels.tolist(), [0, 1])
+
     def test_pairwise_loss_uses_only_same_species_different_labels(self):
         from pbiomon_stage2_probe import WithinSpeciesPairs, fit_global
         y = torch.tensor([4, 1, 1, 2, 1, 3, 2, 4, 4])

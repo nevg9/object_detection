@@ -87,14 +87,20 @@ class _BackboneWrapper(nn.Module):
         else:
             raise ValueError(f"Unsupported Stage-2 backbone: {backbone_name!r}; expected one of {SUPPORTED_BACKBONES}")
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, patch_std: bool = False) -> torch.Tensor:
+        if patch_std and self.kind != "dinov2":
+            raise ValueError("Patch statistics require a DINOv2 backbone")
         if self.kind == "dinov2":
             out = self.net(pixel_values=x)
             tokens = out.last_hidden_state  # (B, 1 + reg + N_patches, D)
             cls_tok = tokens[:, 0]
             patch_start = 1 + self.num_registers
-            patch_mean = tokens[:, patch_start:].mean(dim=1)
-            return torch.cat((cls_tok, patch_mean), dim=-1)
+            patches = tokens[:, patch_start:]
+            pooled = [cls_tok, patches.mean(dim=1)]
+            if patch_std:
+                # Local variation across image patches. Never include CLS or register tokens.
+                pooled.append(patches.float().std(dim=1, unbiased=False).to(tokens.dtype))
+            return torch.cat(pooled, dim=-1)
         if self.kind == "convnext":
             feat = self.net(x)
             pooled = feat.mean(dim=(-2, -1), keepdim=True)
@@ -219,10 +225,13 @@ class Stage2CascadeClassifier(nn.Module):
                 p.requires_grad = bool(trainable)
 
     def forward(self, images: torch.Tensor, meta: torch.Tensor, *,
-                return_features: bool = False) -> dict[str, torch.Tensor]:
-        vis = self.backbone(images)
+                return_features: bool = False, patch_std: bool = False) -> dict[str, torch.Tensor]:
+        vis = self.backbone(images, patch_std=True) if patch_std else self.backbone(images)
         m_emb = self.meta_mlp(meta.to(dtype=vis.dtype))
-        h = self.shared_proj(torch.cat((vis, m_emb), dim=-1))
+        # The auxiliary feature is only for the complete-label head. Preserve the
+        # original species, attributes, and background/person branches exactly.
+        base = vis[:, :self.backbone.feat_dim] if patch_std else vis
+        h = self.shared_proj(torch.cat((base, m_emb), dim=-1))
 
         h_sp = F.dropout(h, p=self.dropout_p, training=self.training)
         scale = self.logit_scale.exp().clamp(4.0, 40.0).to(dtype=h_sp.dtype)
@@ -256,8 +265,8 @@ class Stage2CascadeClassifier(nn.Module):
 
     @torch.no_grad()
     def predict_probs(self, images: torch.Tensor, meta: torch.Tensor, temp: float = 1.0, *,
-                      return_features: bool = False) -> dict[str, torch.Tensor]:
-        out = self.forward(images, meta, return_features=return_features)
+                      return_features: bool = False, patch_std: bool = False) -> dict[str, torch.Tensor]:
+        out = self.forward(images, meta, return_features=return_features, patch_std=patch_std)
         sp_raw = out["sp_logits"].float() / max(float(temp), 1e-4)
         p_all = F.softmax(sp_raw, dim=-1)
         p_bg = p_all[:, self.bg_class_id]

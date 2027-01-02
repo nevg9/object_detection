@@ -63,6 +63,7 @@ def save_archive_cache(path, args, rows, predictions, features):
         np.savez(f, indices=np.asarray(keys, dtype=np.int32), features=np.concatenate(features),
                  bg=np.asarray(bg, dtype=np.float32), person=np.asarray(person, dtype=np.float32),
                  species=np.stack(species), gender=np.stack(gender), age=np.stack(age),
+                 patch_std=getattr(args, "patch_std", False),
                  proposals_sha256=checksum(args.archive_proposals), checkpoint_sha256=checksum(args.stage2_ckpt),
                  registry_sha256=checksum(args.frozen / "classes.json"))
 
@@ -79,6 +80,7 @@ def infer_stage2_detailed(
     workers: int = 6,
     device: torch.device,
     keep_full_probs: bool = False,
+    patch_std: bool = False,
 ) -> dict[tuple[int, int], tuple[Any, ...]]:
     """Run Stage-2 and return separate (p_bg, p_person[, p_sp, p_g, p_a]) per box."""
     flat_items: list[tuple[int, int, str, list[float]]] = []
@@ -99,7 +101,7 @@ def infer_stage2_detailed(
         imgs = imgs.to(device, non_blocking=True)
         metas = metas.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp):
-            out = model.predict_probs(imgs, metas, temp=1.0)
+            out = model.predict_probs(imgs, metas, temp=1.0, patch_std=patch_std)
         p_bg = out["p_bg"].cpu().numpy()
         p_person = out["p_person"].cpu().numpy() if "p_person" in out else np.zeros_like(p_bg)
         if keep_full_probs:
@@ -448,6 +450,7 @@ def main():
     parser.add_argument("--head-prior-power", type=float, default=0.)
     parser.add_argument("--head-species-weight", type=float, default=0.)
     parser.add_argument("--head-support", type=float, default=0.)
+    parser.add_argument("--patch-std", action="store_true", help="Include DINO patch variability in the evaluation cache")
     parser.add_argument("--archive-cache", type=Path,
                         help="Save held-out features and probabilities for offline scoring, never for fitting")
     parser.add_argument("--reuse-props", action="store_true", help="Explicitly reuse matching saved empty and human predictions")
@@ -459,6 +462,13 @@ def main():
         parser.error("Provide --exact-head and a positive --head-weight together")
     if (args.head_prior_power or args.head_species_weight or args.head_support) and not args.exact_head:
         parser.error("Prior correction or species pooling requires --exact-head")
+    if args.exact_head:
+        head_info = torch.load(args.exact_head, map_location="cpu", weights_only=True)["metadata"]["sample"]
+        if args.patch_std and not head_info.get("patch_std", False):
+            parser.error("Selected classifier was trained without --patch-std")
+        args.patch_std = head_info.get("patch_std", False)
+    elif args.patch_std and not args.archive_cache:
+        parser.error("--patch-std requires --archive-cache or a compatible classifier")
     if args.reuse_props and not args.save_props_dir:
         parser.error("--reuse-props requires --save-props-dir")
     if not 0.0 <= args.alpha <= 1.0:
@@ -570,6 +580,7 @@ def main():
         archive_s2 = infer_stage2_detailed(
             s2_model, archive_rows, prop_key="proposals", out_size=out_size, context_margin=ctx_margin,
             batch_size=args.s2_batch, workers=args.workers, device=device, keep_full_probs=True,
+            patch_std=args.patch_std,
         )
     finally:
         if args.archive_cache or args.exact_head:
@@ -630,7 +641,7 @@ def main():
         from pbiomon_stage2_probe import calibrate_head, exact_logits
 
         logits = exact_logits(args.exact_head, np.concatenate(features), list(archive_s2),
-                              checksum(args.stage2_ckpt), args.frozen, predictions=archive_s2)
+                              checksum(args.stage2_ckpt), args.frozen, predictions=archive_s2, patch_std=args.patch_std)
         logits, archive_s2 = calibrate_head(args.exact_head, args.frozen, logits, archive_s2, schema, scoring,
                                             args.head_prior_power, args.head_species_weight, args.head_support)
         report["exact_head"] = dict(path=str(args.exact_head), sha256=checksum(args.exact_head),

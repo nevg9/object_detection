@@ -17,6 +17,7 @@ class OnlineExactHead(nn.Module):
         super().__init__()
         self.stage2_sha256 = state["metadata"]["checkpoint_sha256"]
         self.registry_sha256 = state["metadata"]["sample"]["registry_sha256"]
+        self.patch_std = bool(state["metadata"]["sample"].get("patch_std", False))
         counts = state["counts"].float()
         cap = state["metadata"]["sample"]["cap"]
         if (state["metadata"].get("task", "exact") != "exact" or cap < 1 or
@@ -91,7 +92,7 @@ def predict_online(model, head, crops, metadata, detection):
     if model.training:
         raise ValueError("Call eval() before online prediction")
     with torch.amp.autocast("cuda", enabled=crops.is_cuda):
-        out = model.predict_probs(crops, metadata, return_features=True)
+        out = model.predict_probs(crops, metadata, return_features=True, patch_std=getattr(head, "patch_std", False))
     with torch.amp.autocast(crops.device.type, enabled=False):
         sp, exact = head(out.pop("features"), out["p_species"], out["p_gender"], out["p_age"], detection)
     out["p_species"] = sp
@@ -102,12 +103,13 @@ def predict_online(model, head, crops, metadata, detection):
 class _CropEncoder(nn.Module):
     """Trace only the image network. All class mapping and shape checks stay scripted."""
 
-    def __init__(self, model):
+    def __init__(self, model, patch_std):
         super().__init__()
         self.model = model
+        self.patch_std = patch_std
 
     def forward(self, crops, metadata):
-        p = self.model.predict_probs(crops, metadata, return_features=True)
+        p = self.model.predict_probs(crops, metadata, return_features=True, patch_std=self.patch_std)
         return p["features"], p["p_species"], p["p_gender"], p["p_age"], p["p_bg"], p["p_person"]
 
 
@@ -144,7 +146,8 @@ def compile_stage2(model, head, size, context_margin):
 
     if model.training or model.person_class_id is None:
         raise ValueError("Expected eval mode with both person and background outputs")
-    encoder = torch.jit.trace(_CropEncoder(model).eval(), sample(2)[:2], check_trace=False)
+    encoder = torch.jit.trace(_CropEncoder(model, getattr(head, "patch_std", False)).eval(),
+                              sample(2)[:2], check_trace=False)
     module = torch.jit.script(_Stage2(encoder, head, size, context_margin).eval())
     for count in (1, 3):
         inputs = sample(count)
