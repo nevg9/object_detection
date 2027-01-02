@@ -81,6 +81,10 @@ class TestPbiomonCascade(unittest.TestCase):
         # The low-confidence duplicate must not repair the higher-ranked prediction.
         result = _diagnose_animal_boxes(records, [[(0.1, 3), (0.9, 1)], [], [(0.1, 1), (0.9, 3)]], schema)
         self.assertEqual(result["detector_ap50"], result["fused_objectness_ap50"])
+        det = result["detector_joint_metrics"]
+        self.assertEqual((det["kept"], det["matched50"], det["targets"]), (2, 2, 3))
+        self.assertEqual(det["recall50"], 2/3)
+        self.assertEqual(det["precision50"], 1.)
         self.assertEqual(result["top1_at_iou50"], dict(
             targets=3, matched=2, wrong_species=0, gender_only=1, age_only=0, both_attributes=1,
             exact=0, unknown_to_known_gender=1, known_to_unknown_gender=1,
@@ -89,6 +93,20 @@ class TestPbiomonCascade(unittest.TestCase):
         self.assertEqual(recall["gender_0"], dict(targets=2, correct=0, recall=0.))
         self.assertEqual(recall["age_3"], dict(targets=3, correct=1, recall=1/3))
         self.assertEqual(recall["archive_video"], dict(targets=3, correct=0, recall=0.))
+
+    def test_detector_metrics_separate_iou_levels_and_count_false_positives(self):
+        from pbiomon_cascade_eval import detector_metrics
+        box = dict(xyxy=[0, 0, 10, 6], conf=0.20)
+        records = [dict(proposals=[box], gts=[dict(xyxy=[0, 0, 10, 10])]),
+                   dict(proposals=[box], gts=[])]
+        result = detector_metrics(records)
+        self.assertGreater(result["ap50"], 0)
+        self.assertEqual(result["ap75"], 0)
+        self.assertEqual(result["precision50"], .5)
+        self.assertEqual(result["recall50"], 1.)
+        self.assertEqual(detector_metrics(records, threshold=.21)["kept"], 0)
+        self.assertEqual(detector_metrics([dict(proposals=[], gts=[box])])["recall50"], 0)
+        self.assertEqual(detector_metrics([records[1]])["ap50"], 0)
 
     def test_training_prior_and_conditional_attribute_scores(self):
         from pbiomon_attr_head import build_attribute_schema

@@ -390,6 +390,37 @@ def infer_stage2_on_proposals(
     return results
 
 
+def detector_metrics(records, threshold=0.20):
+    """Ignore category labels and use the joint evaluator's matching, sorting and AP integration."""
+    from ultralytics.utils.metrics import ap_per_class
+
+    matches, scores = [], []
+    targets = 0
+    for rec in records:
+        props, gts = rec["proposals"], rec["gts"]
+        targets += len(gts)
+        if not props:
+            continue
+        conf = [p["conf"] for p in props]
+        order = np.argsort(conf)[::-1]
+        boxes = np.asarray([p["xyxy"] for p in props], dtype=np.float32)[order]
+        gt_boxes = np.asarray([gt["xyxy"] for gt in gts], dtype=np.float32).reshape(-1, 4)
+        matches.append(match_predictions_to_gt(boxes, np.zeros(len(boxes)), gt_boxes, np.zeros(len(gts))))
+        scores.append(np.asarray(conf, dtype=np.float32)[order])
+    tp = np.concatenate(matches) if matches else np.empty((0, len(IOU_THRESHOLDS)), dtype=bool)
+    confidence = np.concatenate(scores) if scores else np.empty(0, dtype=np.float32)
+    if targets and len(confidence):
+        ap = ap_per_class(tp, confidence, np.zeros(len(tp)), np.zeros(targets), plot=False)[5][0]
+    else:
+        ap = np.zeros(len(IOU_THRESHOLDS))
+    keep = confidence >= threshold
+    count = int(keep.sum())
+    matched = int(tp[keep, 0].sum())
+    return dict(targets=targets, proposals=len(confidence), ap50=float(ap[0]), ap75=float(ap[5]),
+                ap50_95=float(ap.mean()), confidence=threshold, kept=count, matched50=matched,
+                precision50=matched / max(count, 1), recall50=matched / max(targets, 1))
+
+
 def _diagnose_animal_boxes(records, predictions, schema):
     """Measure AP without class splits, then audit one top-ranked tuple per matched box.
 
@@ -456,6 +487,7 @@ def _diagnose_animal_boxes(records, predictions, schema):
         item["recall"] = item["correct"] / item["targets"]
     iou50 = IOU_THRESHOLDS[:1]
     return {
+        "detector_joint_metrics": detector_metrics(records),
         "detector_ap50": _match_ap_per_class(detector, 0, iou50)["ap50"],
         "fused_objectness_ap50": _match_ap_per_class(fused, 0, iou50)["ap50"],
         "top1_at_iou50": counts,
