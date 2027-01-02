@@ -128,6 +128,36 @@ class TestSelection(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and cv2")
 class TestStage2Factors(unittest.TestCase):
+    def test_prior_correction_uses_training_frequencies_and_applies_species_prior_once(self):
+        from pbiomon_stage2_probe import adjust_head_prior
+
+        key = (0, 0)
+        raw = np.array([.25, .75])
+        original = {key: (.15, .05, raw, np.array([.5, .25, .25]), np.array([.25]*4))}
+        logits = {key: np.zeros(3, dtype=np.float32)}
+        args = (logits, original, np.array([4, 1, 4]), 4, np.array([16, 1, 4]),
+                np.array([0, 0, 1]), np.array([3., 1.]))
+        adjusted, pred = adjust_head_prior(*args, power=1., species_weight=.5)
+        np.testing.assert_allclose(np.exp(adjusted[key]), [4., .5, 1.], rtol=1e-6)
+        pooled = pred[key][2] * args[-1]
+        self.assertAlmostEqual(pooled[0] / pooled[1], 4.5 ** .5, places=5)
+        self.assertEqual(pred[key][:2], original[key][:2])
+        self.assertIs(pred[key][3], original[key][3])
+        self.assertIs(pred[key][4], original[key][4])
+        np.testing.assert_array_equal(original[key][2], [.25, .75])
+        np.testing.assert_array_equal(logits[key], np.zeros(3))
+        options = dict(power=.5, species_weight=.2, support=32., cls_ga=(np.array([0, 1, 2]), np.array([0, 1, 2])))
+        shrunk, pooled = adjust_head_prior(*args, **options)
+        self.assertTrue(np.isfinite(pooled[key][2]).all())
+        shifted, _ = adjust_head_prior({key: np.array([42., 42., -32.])}, *args[1:], **options)
+        np.testing.assert_allclose(shrunk[key], shifted[key], rtol=1e-5)
+        # The original second class has conditional mass 1/3. The frequency-adjusted
+        # head assigns it sqrt(.5) / (sqrt(4) + sqrt(.5)) and has one training example.
+        q = np.sqrt(.5) / (2 + np.sqrt(.5))
+        self.assertAlmostEqual(shrunk[key][1], np.log(.25 * .25) + np.log(3 * q) / np.sqrt(33), places=6)
+        with self.assertRaises(ValueError):
+            adjust_head_prior(*args, power=-1, species_weight=.5)
+
     def test_conditional_age_uses_only_multi_age_species_and_preserves_gender_odds(self):
         from pbiomon_stage2_probe import fit_age
 

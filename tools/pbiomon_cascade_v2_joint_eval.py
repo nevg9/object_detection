@@ -445,6 +445,9 @@ def main():
     parser.add_argument("--by-origin", action="store_true", help="Report photo and video top-1 exact recall separately")
     parser.add_argument("--exact-head", type=Path, help="Optional train-only linear classifier")
     parser.add_argument("--head-weight", type=float, default=0.)
+    parser.add_argument("--head-prior-power", type=float, default=0.)
+    parser.add_argument("--head-species-weight", type=float, default=0.)
+    parser.add_argument("--head-support", type=float, default=0.)
     parser.add_argument("--archive-cache", type=Path,
                         help="Save held-out features and probabilities for offline scoring, never for fitting")
     parser.add_argument("--reuse-props", action="store_true", help="Explicitly reuse matching saved empty and human predictions")
@@ -454,6 +457,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.head_weight <= 1 or (args.exact_head is None) != (args.head_weight == 0):
         parser.error("Provide --exact-head and a positive --head-weight together")
+    if (args.head_prior_power or args.head_species_weight or args.head_support) and not args.exact_head:
+        parser.error("Prior correction or species pooling requires --exact-head")
     if args.reuse_props and not args.save_props_dir:
         parser.error("--reuse-props requires --save-props-dir")
     if not 0.0 <= args.alpha <= 1.0:
@@ -622,12 +627,15 @@ def main():
     }
     logits = None
     if args.exact_head:
-        from pbiomon_stage2_probe import exact_logits
+        from pbiomon_stage2_probe import calibrate_head, exact_logits
 
         logits = exact_logits(args.exact_head, np.concatenate(features), list(archive_s2),
                               checksum(args.stage2_ckpt), args.frozen, predictions=archive_s2)
+        logits, archive_s2 = calibrate_head(args.exact_head, args.frozen, logits, archive_s2, schema, scoring,
+                                            args.head_prior_power, args.head_species_weight, args.head_support)
         report["exact_head"] = dict(path=str(args.exact_head), sha256=checksum(args.exact_head),
-                                    weight=args.head_weight)
+                                    weight=args.head_weight, prior_power=args.head_prior_power,
+                                    species_weight=args.head_species_weight, support=args.head_support)
     evaluate_animal_domain(report, archive_rows, archive_s2, schema, train_counts, scoring,
                            logits=logits, weight=args.head_weight)
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

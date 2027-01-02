@@ -181,6 +181,79 @@ def normalized_features(x, center, scale):
     return nn.functional.normalize((x.float() - center) / scale, dim=1) * x.shape[1] ** .5
 
 
+def _within_species(logits, species, n_species):
+    peaks = np.full(n_species, -np.inf)
+    np.maximum.at(peaks, species, logits)
+    centered = logits - peaks[species]
+    norm = np.bincount(species, weights=np.exp(centered), minlength=n_species)
+    return centered - np.log(norm[species])
+
+
+def adjust_head_prior(logits, predictions, sampled, cap, boxes, species, species_prior, power, species_weight, *,
+                      support=0., cls_ga=None):
+    """Correct the head's capped and weighted class frequency, then optionally pool species odds."""
+    if not (0 <= power <= 1 and 0 <= species_weight <= 1):
+        raise ValueError("Head prior power and species weight must be in [0, 1]")
+    if cap < 1 or not (sampled > 0).any() or (boxes < sampled).any():
+        raise ValueError("Invalid sampled or original training frequencies")
+    if support < 0 or not np.isfinite(support) or (support and cls_ga is None):
+        raise ValueError("Support shrinkage requires a nonnegative strength and class attributes")
+    supported = sampled > 0
+    pool_species = species_weight > 0
+    if support:
+        sp_count = np.bincount(species, weights=sampled, minlength=len(species_prior))
+        species_weight = species_weight * np.sqrt(sp_count / (sp_count + support))
+        trust = np.sqrt(sampled / (sampled + support))
+    n = np.maximum(sampled, 1)
+    effective = n * np.minimum(5., np.sqrt(cap / n))
+    offset = (power * np.log(np.maximum(boxes, 1) / effective)).astype(np.float32)
+    offset[sampled == 0] = 0.
+    adjusted, scores = {}, {}
+    for k, (bg, person, raw, gender, age) in predictions.items():
+        head = logits[k] + offset
+        if pool_species:
+            # Convert back to pre-prior scores because the existing evaluator applies
+            # the species training prior exactly once, after the two heads are pooled.
+            mass = np.zeros(len(head), dtype=np.float64)
+            mass[supported] = np.exp((head[supported] - head[supported].max()).astype(np.float64))
+            aux = np.bincount(species, weights=mass, minlength=len(species_prior))
+            aux /= aux.sum()
+            base = np.maximum(raw, 1e-7) * species_prior
+            base /= base.sum()
+            ratio = np.where(aux > 0, np.maximum(aux, 1e-15) / base, 1.)
+            pooled = base * ratio ** species_weight / species_prior
+            raw = (pooled / pooled.sum()).astype(np.float32)
+        if support:
+            # Shrink the *difference* between conditional log probabilities. Raw
+            # logits have an arbitrary species-wide offset that would bias small classes.
+            base_ga = np.log(np.maximum((gender[:, None] * age[None, :])[cls_ga], 1e-12))
+            diff = (_within_species(head, species, len(species_prior))
+                    - _within_species(base_ga, species, len(species_prior)))
+            head = (base_ga + trust * diff).astype(np.float32)
+        adjusted[k] = head
+        scores[k] = (bg, person, raw, gender, age)
+    return adjusted, scores
+
+
+def calibrate_head(path, frozen, logits, predictions, schema, scoring, power, species_weight, support=0.):
+    if power == species_weight == support == 0:
+        return logits, predictions
+    from pbiomon_cascade_eval import species_prior_weights
+
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state["metadata"].get("task", "exact") != "exact":
+        raise ValueError("Frequency correction requires a global exact classifier")
+    counts = json.loads((frozen / "class-counts.json").read_bytes())["train"]
+    prior = species_prior_weights(schema, counts["images"], scoring["species_prior_power"])
+    if prior is None:
+        prior = np.ones(schema["nc_sp"])
+    sampled = state["counts"].numpy()
+    boxes = np.array([counts["boxes"].get(str(i), 0) for i in range(len(sampled))])
+    return adjust_head_prior(logits, predictions, sampled, state["metadata"]["sample"]["cap"],
+                             boxes, np.array(schema["cls_to_sp"]), prior, power, species_weight, support=support,
+                             cls_ga=(np.array(schema["cls_to_g"]), np.array(schema["cls_to_a"])))
+
+
 @torch.inference_mode()
 def exact_logits(head_path, features, keys, checkpoint_sha256, frozen, *, predictions=None):
     """Score already extracted crops. Ground truth never enters the classifier."""

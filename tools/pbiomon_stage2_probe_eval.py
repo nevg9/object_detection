@@ -11,7 +11,7 @@ from pbiomon_attr_head import build_attribute_schema
 from pbiomon_cascade_v2_joint_eval import attach_archive_origins, evaluate_animal_domain
 from pbiomon_crop_utils import read_jsonl_gz
 from pbiomon_stage2_ablation import SCORE, decide, summary
-from pbiomon_stage2_probe import exact_logits
+from pbiomon_stage2_probe import calibrate_head, exact_logits
 from pbiomon_train import checksum, write_json
 
 
@@ -43,15 +43,19 @@ def replay(args):
     head = args.work / "head.pt"
     result = {}
     for weight in [0., *args.weights]:
-        # Only exact-score ranking changes. The species model and all routing decisions are fixed.
+        # The background and person probabilities used for routing always stay fixed.
         report = {k: v for k, v in ref.items() if not k.startswith("archive_animal_")}
         if weight:
-            report["exact_head"] = dict(path=str(head), sha256=checksum(head), weight=weight)
+            report["exact_head"] = dict(path=str(head), sha256=checksum(head), weight=weight,
+                                        prior_power=args.head_prior_power, species_weight=args.head_species_weight,
+                                        support=args.head_support)
         evaluate_animal_domain(report, rows, scores, schema, counts, ref["scoring"],
                                logits=logits if weight else None, weight=weight)
         if not weight:
             if report != ref:
                 raise ValueError("Cached base predictions did not reproduce the original report")
+            logits, scores = calibrate_head(head, args.frozen, logits, scores, schema, ref["scoring"],
+                                             args.head_prior_power, args.head_species_weight, args.head_support)
         else:
             write_json(args.work / f"joint-{weight}.json", report)
         if args.smoke:
@@ -72,6 +76,9 @@ def main():
     for key in ("frozen", "archive-proposals", "reference", "work"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--weights", nargs="+", type=float, default=[.25, .5])
+    parser.add_argument("--head-prior-power", type=float, default=0.)
+    parser.add_argument("--head-species-weight", type=float, default=0.)
+    parser.add_argument("--head-support", type=float, default=0.)
     parser.add_argument("--smoke", action="store_true", help="Small fixture only, writes no selection result")
     args = parser.parse_args()
     if any(not 0 < w <= 1 for w in args.weights):
